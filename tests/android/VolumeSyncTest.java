@@ -60,47 +60,68 @@ public final class VolumeSyncTest {
 
         // Host-only Android Bluetooth headsets on API 36 (unsupported) and on API 37 before
         // any macOS guest pairing/session must NOT pin iDroid Speakers or disable volume sync.
+        String headsetA = "AA:AA:AA:AA:AA:01";
+        String headsetB = "BB:BB:BB:BB:BB:02";
         VolumeSync.MacSpeakerSync macSync = new VolumeSync.MacSpeakerSync();
         check(!macSync.isolated(), "macOS speaker starts unisolated");
-        check(!macSync.updateRoutes(false, false, true) && !macSync.isolated(),
+        check(!macSync.updateRoutes(false, false, null, headsetA) && !macSync.isolated(),
                 "API 36 host-only A2DP headset keeps normal Android routing");
-        check(!macSync.updateRoutes(true, false, true) && !macSync.isolated(),
+        check(!macSync.updateRoutes(true, false, null, headsetA) && !macSync.isolated(),
                 "API 37 host-only A2DP headset before guest pairing keeps normal routing");
 
-        // Once a supported macOS Bluetooth audio session activates, isolation latches.
-        check(!macSync.updateRoutes(true, true, true) && macSync.isolated(),
-                "active guest ACL + host A2DP isolates macOS speaker");
-        // Manual macOS Disconnect drops guest ACL while Android keeps physical A2DP:
+        // Once a supported macOS Bluetooth audio session activates, isolation binds to headset A.
+        check(!macSync.updateRoutes(true, true, headsetA, headsetA) && macSync.isolated(),
+                "active guest ACL + host A2DP isolates macOS speaker for headset A");
+        // Manual macOS Disconnect drops guest ACL while Android keeps physical A2DP on headset A:
         // macOS iDroid Speakers must remain pinned and decoupled (no return to speaker sync).
-        check(!macSync.updateRoutes(true, false, true) && macSync.isolated(),
-                "manual macOS Disconnect with physical A2DP still connected keeps speaker isolated");
-        // Once Android's physical A2DP disconnects too, isolation ends cleanly.
-        check(macSync.updateRoutes(true, false, false) && !macSync.isolated(),
+        check(!macSync.updateRoutes(true, false, null, headsetA) && macSync.isolated(),
+                "manual macOS Disconnect with same physical headset A keeps speaker isolated");
+        // Direct switch from guest headset A to host-only headset B with NO intervening
+        // empty-route callback (e.g. swapped while backgrounded) must immediately clear isolation.
+        check(macSync.updateRoutes(true, false, null, headsetB) && !macSync.isolated(),
+                "direct switch from guest headset A to host-only headset B clears isolation");
+        check(!macSync.updateRoutes(true, false, null, headsetB) && !macSync.isolated(),
+                "host-only headset B stays unisolated on subsequent callbacks");
+        check(!macSync.updateRoutes(true, false, null, null) && !macSync.isolated(),
+                "disconnecting host-only headset B does not emit spurious return");
+
+        // Re-establish guest isolation on headset A, then confirm normal physical disconnect clears it.
+        check(!macSync.updateRoutes(true, true, headsetA, headsetA) && macSync.isolated(),
+                "re-entering isolation on headset A");
+        check(!macSync.updateRoutes(true, false, null, headsetA) && macSync.isolated(),
+                "manual Disconnect keeps headset A isolated");
+        check(macSync.updateRoutes(true, false, null, null) && !macSync.isolated(),
                 "physical A2DP disconnect ends isolation and returns to speaker sync");
-        // A later host-only headset (never paired to macOS) must again remain unisolated.
-        check(!macSync.updateRoutes(true, false, true) && !macSync.isolated(),
+        // A later host-only headset B (never paired to macOS) must again remain unisolated.
+        check(!macSync.updateRoutes(true, false, null, headsetB) && !macSync.isolated(),
                 "subsequent host-only headset after physical disconnect stays unisolated");
-        check(!macSync.updateRoutes(true, false, false) && !macSync.isolated(),
+        check(!macSync.updateRoutes(true, false, null, null) && !macSync.isolated(),
                 "clearing subsequent host-only headset does not emit spurious return");
 
-        // Activity recreation while a guest-only manual Disconnect is latched on physical A2DP
-        // preserves isolation until physical A2DP disconnects.
+        // Activity recreation while a guest-only manual Disconnect is latched on physical headset A
+        // preserves isolation for A, and clears immediately if Android switches directly to B.
         VolumeSync.MacSpeakerSync recreatedSync = new VolumeSync.MacSpeakerSync();
-        check(!recreatedSync.updateRoutes(true, false, true, true) && recreatedSync.isolated(),
-                "latched manual Disconnect restores speaker isolation across recreation");
-        check(recreatedSync.updateRoutes(true, false, false, false) && !recreatedSync.isolated(),
-                "physical A2DP disconnect clears restored isolation");
+        check(!recreatedSync.updateRoutes(true, false, null, headsetA, headsetA) && recreatedSync.isolated(),
+                "latched manual Disconnect restores speaker isolation across recreation for headset A");
+        check(recreatedSync.updateRoutes(true, false, null, headsetB, null) && !recreatedSync.isolated(),
+                "direct switch to headset B after recreation clears restored isolation");
 
         // Reverse teardown order (physical A2DP removed just before guest ACL stops).
-        check(!macSync.updateRoutes(true, true, true) && macSync.isolated(),
+        check(!macSync.updateRoutes(true, true, headsetA, headsetA) && macSync.isolated(),
                 "re-entering isolation on reconnect");
-        check(!macSync.updateRoutes(true, true, false) && macSync.isolated(),
+        check(!macSync.updateRoutes(true, true, headsetA, null) && macSync.isolated(),
                 "guest ACL still active keeps isolation until BluetoothOutput finishes stopping");
-        check(macSync.updateRoutes(true, false, false) && !macSync.isolated(),
+        check(macSync.updateRoutes(true, false, null, null) && !macSync.isolated(),
                 "final guest ACL stop completes return to speaker sync");
 
-        // Immediate mute / manual volume adjustment right after route switch must never be swallowed.
+        // Prior zero -> non-zero host seed -> immediate return to zero (inside the 500 ms window)
+        // must NEVER be discarded as a stale echo.
         long t0 = 10_000L;
+        macSync.onSeededAfterTransition(0f, 0.50f, max15, t0);
+        check(!macSync.consumeStaleEcho(0f, max15, t0 + 20L),
+                "prior-zero, nonzero-seed, immediate return to zero within window is preserved");
+
+        // Immediate mute from a non-zero prior level must also never be swallowed.
         macSync.onSeededAfterTransition(0.75f, 0.50f, max15, t0);
         check(!macSync.consumeStaleEcho(0f, max15, t0 + 50L),
                 "immediate mute right after route transition is preserved");
@@ -109,20 +130,17 @@ public final class VolumeSyncTest {
         check(!macSync.consumeStaleEcho(0.75f, max15, t0 + 100L),
                 "later intentional adjustment to prior level is preserved");
 
-        // A single in-flight echo of the exact pre-transition speaker level is dropped once.
+        // A single in-flight echo of a non-zero pre-transition speaker level is dropped once.
         macSync.onSeededAfterTransition(0.75f, 0.50f, max15, t0);
         check(macSync.consumeStaleEcho(0.75f, max15, t0 + 50L),
-                "single in-flight pre-transition echo within window is suppressed");
+                "single in-flight non-zero pre-transition echo within window is suppressed");
         check(!macSync.consumeStaleEcho(0.75f, max15, t0 + 100L),
                 "second update at same level is treated as intentional user change");
 
         // When no echo arrives (guest applies host seed without echoing back), the stale
-        // expectation expires promptly so later selecting the prior level (including 0) applies.
-        macSync.onSeededAfterTransition(0f, 0.50f, max15, t0);
-        check(!macSync.consumeStaleEcho(0f, max15, t0 + VolumeSync.MacSpeakerSync.STALE_ECHO_WINDOW_MS),
-                "selecting prior mute (0) after window expires with no echo is preserved");
+        // expectation expires promptly so later selecting the prior non-zero level applies.
         macSync.onSeededAfterTransition(0.75f, 0.50f, max15, t0);
-        check(!macSync.consumeStaleEcho(0.75f, max15, t0 + VolumeSync.MacSpeakerSync.STALE_ECHO_WINDOW_MS + 100L),
+        check(!macSync.consumeStaleEcho(0.75f, max15, t0 + VolumeSync.MacSpeakerSync.STALE_ECHO_WINDOW_MS),
                 "selecting prior non-zero level after window expires with no echo is preserved");
         System.out.println("VolumeSyncTest passed");
     }

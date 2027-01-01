@@ -2017,10 +2017,12 @@ public class MainActivity extends Activity {
      */
     private void syncMacSpeakerIsolation(boolean guestBtActive) {
         boolean supported = Build.VERSION.SDK_INT >= 37;
-        boolean hostA2dp = supported && BluetoothOutput.hasHostA2dpOutput(this);
-        boolean latchedDisconnect = supported && hostA2dp && bluetooth.pairing.hasActiveManualDisconnect();
+        String guestAddr = (supported && guestBtActive) ? BluetoothOutput.activeMacAudioAddress() : null;
+        String hostA2dpAddr = supported ? BluetoothOutput.hostA2dpAddress(this) : null;
+        String latchedAddr = (supported && hostA2dpAddr != null)
+                ? bluetooth.pairing.activeManualDisconnectAddress() : null;
         boolean returnedToSpeaker = macSpeakerSync.updateRoutes(
-                supported, guestBtActive, hostA2dp, latchedDisconnect);
+                supported, guestBtActive, guestAddr, hostA2dpAddr, latchedAddr);
         boolean isolated = macSpeakerSync.isolated();
         AudioLink s = sound;
         if (s != null) {
@@ -2070,9 +2072,12 @@ public class MainActivity extends Activity {
     private void syncMacVolume() {
         volumeAtHide = -1;  // answered here: the phone's volume is the Mac's
         boolean supported = Build.VERSION.SDK_INT >= 37;
-        boolean hostA2dp = supported && BluetoothOutput.hasHostA2dpOutput(this);
-        boolean latchedDisconnect = supported && hostA2dp && bluetooth.pairing.hasActiveManualDisconnect();
-        macSpeakerSync.updateRoutes(supported, BluetoothOutput.isMacAudioActive(), hostA2dp, latchedDisconnect);
+        boolean guestBtActive = supported && BluetoothOutput.isMacAudioActive();
+        String guestAddr = guestBtActive ? BluetoothOutput.activeMacAudioAddress() : null;
+        String hostA2dpAddr = supported ? BluetoothOutput.hostA2dpAddress(this) : null;
+        String latchedAddr = (supported && hostA2dpAddr != null)
+                ? bluetooth.pairing.activeManualDisconnectAddress() : null;
+        macSpeakerSync.updateRoutes(supported, guestBtActive, guestAddr, hostA2dpAddr, latchedAddr);
         if (macSpeakerSync.isolated()) {
             // Android STREAM_MUSIC is isolated for a macOS Bluetooth session; keep Speaker
             // decoupled and allow macOS's Speaker replay to populate the pinned speaker gain.

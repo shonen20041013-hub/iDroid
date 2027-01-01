@@ -242,6 +242,15 @@ final class BluetoothLink {
         }
     }
 
+    private boolean macInquiryAllowed(boolean macForeground, long now) {
+        if (!macForeground) return false;
+        if (inquiry.recentInput(now, 15_000)) return true;
+        BluetoothAdapter adapter = adapter(activity);
+        return adapter != null
+                && adapter.getProfileConnectionState(BluetoothProfile.A2DP)
+                        == BluetoothProfile.STATE_CONNECTED;
+    }
+
     // Return true only if a worker took ownership of the socket. Keep the
     // listener free for power notices and the other transport during a scan.
     private boolean handle(LocalSocket peer) throws ErrnoException, IOException {
@@ -349,27 +358,18 @@ final class BluetoothLink {
                     activity.runOnUiThread(() -> { if (!closed) reconcile.run(); });
                 }
             }
-            boolean macInquiryAllowed = false;
-            if (msg[0] == 'I' && macForeground) {
-                BluetoothAdapter adapter = adapter(activity);
-                boolean a2dpUp = adapter != null
-                        && adapter.getProfileConnectionState(BluetoothProfile.A2DP)
-                                == BluetoothProfile.STATE_CONNECTED;
-                macInquiryAllowed = a2dpUp || inquiry.recentInput(now, 15_000);
-            }
-            if (msg[0] != 'I' || (!search.hasInput() && !macInquiryAllowed) || Os.poll(fds, 350) != 0) return false;
+            boolean macInquiry = msg[0] == 'I' && macInquiryAllowed(macForeground, now);
+            if (msg[0] != 'I'
+                    || (!search.hasInput() && (!macInquiry || !inquiry.canForegroundInquiry(now)))
+                    || Os.poll(fds, 350) != 0) return false;
         }
         synchronized (this) {
             if (closed) return false;
             if (explicit) {
-                // A skipped inquiry consumes the tap but no radio-start slot.
+                // A skipped inquiry consumes the tap (or touchless spacing slot) but no radio-start slot.
                 if (classic != null) return false;
-                boolean macInquiryAllowed = macForeground && (inquiry.recentInput(now, 15_000)
-                        || (adapter(activity) != null
-                                && adapter(activity).getProfileConnectionState(BluetoothProfile.A2DP)
-                                        == BluetoothProfile.STATE_CONNECTED));
-                if (!macInquiryAllowed && !inquiry.consume(search)) return false;
-                if (search.hasInput()) inquiry.consume(search);
+                boolean macInquiry = macInquiryAllowed(macForeground, now);
+                if (!inquiry.acceptClassicInquiry(search, now, macInquiry)) return false;
                 classic = peer;
             } else {
                 if (le != null) return false;

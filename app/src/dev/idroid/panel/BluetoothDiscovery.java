@@ -46,7 +46,8 @@ final class BluetoothDiscovery {
     // bluetoothd reprograms the same LE scan at boot and periodically when
     // idle. Only a request following panel input can start a scan. Consume
     // that input once, even if the guest immediately changes its filters.
-    private long interaction, sequence, consumed;
+    static final long FOREGROUND_INQUIRY_SPACING_MS = SCAN_MS;
+    private long interaction, sequence, consumed, nextForegroundInquiryAt;
     // Allow a scan in Settings followed immediately by a scan in an app.
     // Each of three slots can be used once per rolling thirty seconds.
     private final long[] available = new long[3];
@@ -82,6 +83,31 @@ final class BluetoothDiscovery {
     synchronized boolean consume(Request request) {
         if (request.input <= consumed) return false;
         consumed = request.input;
+        return true;
+    }
+
+    /** True if an automatic touchless foreground Classic inquiry is outside its minimum spacing cooldown. */
+    synchronized boolean canForegroundInquiry(long now) {
+        return now >= nextForegroundInquiryAt;
+    }
+
+    /**
+     * Authorizes a Classic inquiry while decoupling minimum spacing from touch input.
+     * A fresh panel tap ({@code request.hasInput()}) consumes that tap and advances the
+     * foreground cooldown. When {@code allowWithoutInput} is true (macOS foreground
+     * Settings while A2DP is active or within the extended click window), touchless
+     * inquiries remain spaced by at least {@link #FOREGROUND_INQUIRY_SPACING_MS} so the
+     * guest cannot run back-to-back Classic inquiries without user input.
+     */
+    synchronized boolean acceptClassicInquiry(Request request, long now, boolean allowWithoutInput) {
+        if (request.hasInput()) {
+            if (!consume(request)) return false;
+            long nextAt = now + FOREGROUND_INQUIRY_SPACING_MS;
+            if (nextAt > nextForegroundInquiryAt) nextForegroundInquiryAt = nextAt;
+            return true;
+        }
+        if (!allowWithoutInput || now < nextForegroundInquiryAt) return false;
+        nextForegroundInquiryAt = now + FOREGROUND_INQUIRY_SPACING_MS;
         return true;
     }
 

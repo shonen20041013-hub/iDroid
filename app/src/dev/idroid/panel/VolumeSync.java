@@ -29,56 +29,74 @@ final class VolumeSync {
     }
 
     /**
-     * Tracks macOS iDroid Speakers isolation across the guest Bluetooth ACL and Android's
-     * physical A2DP route, plus a short-lived one-shot stale-echo filter when returning to
-     * unpinned built-in speaker sync.
+     * Tracks macOS iDroid Speakers isolation bound to a verified headset address across the
+     * guest Bluetooth ACL and Android's physical A2DP route, plus a short-lived one-shot
+     * stale-echo filter for non-zero pre-transition speaker levels when returning to unpinned
+     * built-in speaker sync.
      */
     static final class MacSpeakerSync {
         /**
-         * Bound on how long an already in-flight pre-transition guest volume packet may be
-         * suppressed after reseeding macOS Speaker. Because guest/audio/idroid_audio.c
-         * applies host seeds without reporting them back, any pending expectation must
-         * expire promptly so a later intentional adjustment to the prior level (including
-         * mute / 0) is never discarded.
+         * Bound on how long an already in-flight non-zero pre-transition guest volume packet
+         * may be suppressed after reseeding macOS Speaker. Because guest/audio/idroid_audio.c
+         * applies host seeds without reporting them back, any pending expectation expires
+         * promptly, and zero-volume / mute records are never suppressed.
          */
         static final long STALE_ECHO_WINDOW_MS = 500L;
 
         private boolean guestBtActive;
-        private boolean hostA2dpActive;
-        private boolean isolationLatched;
+        private String isolatedAddress;
+        private String hostA2dpAddress;
         private float expectedStaleLevel = -1f;
         private long staleExpiresAtMs;
 
+        private static String normalizeAddress(String address) {
+            if (address == null || address.isEmpty()) return null;
+            return address.toUpperCase(java.util.Locale.ROOT);
+        }
+
         synchronized boolean isolated() {
-            return guestBtActive || (isolationLatched && hostA2dpActive);
+            return guestBtActive
+                    || (isolatedAddress != null && isolatedAddress.equals(hostA2dpAddress));
         }
 
         /**
-         * Updates guest ACL and physical Android A2DP route states.
-         * Speaker isolation activates only when a supported macOS Bluetooth audio session
-         * is active (never for a host-only Android A2DP headset on API < 37 or before a
-         * macOS guest session has started), stays latched across a guest-only disconnect
-         * while Android's physical A2DP route remains connected, and clears on physical
-         * disconnect. Returns true only when isolation transitions from true to false.
+         * Updates guest ACL and physical Android A2DP route states, binding speaker isolation
+         * to the verified headset address. Speaker isolation activates only when a supported
+         * macOS Bluetooth audio session is active (or a persisted guest-only manual Disconnect
+         * matches Android's current A2DP headset), stays latched across a guest-only disconnect
+         * while that same physical headset remains connected, and clears immediately if A2DP
+         * disconnects or switches directly to a different (host-only) headset without an
+         * intervening empty-route callback.
+         * Returns true only when isolation transitions from true to false.
          */
-        synchronized boolean updateRoutes(boolean supported, boolean guestBt, boolean hostA2dp) {
-            return updateRoutes(supported, guestBt, hostA2dp, false);
+        synchronized boolean updateRoutes(boolean supported, boolean guestBt,
+                                          String guestAddress, String hostA2dpAddr) {
+            return updateRoutes(supported, guestBt, guestAddress, hostA2dpAddr, null);
         }
 
         synchronized boolean updateRoutes(boolean supported, boolean guestBt,
-                                          boolean hostA2dp, boolean latchedDisconnect) {
+                                          String guestAddress, String hostA2dpAddr,
+                                          String latchedDisconnectAddr) {
             boolean wasIsolated = isolated();
             if (!supported) {
                 guestBtActive = false;
-                hostA2dpActive = false;
-                isolationLatched = false;
+                hostA2dpAddress = null;
+                isolatedAddress = null;
             } else {
+                String normGuest = normalizeAddress(guestAddress);
+                String normHost = normalizeAddress(hostA2dpAddr);
+                String normLatched = normalizeAddress(latchedDisconnectAddr);
                 guestBtActive = guestBt;
-                hostA2dpActive = hostA2dp;
-                if (!hostA2dp) {
-                    isolationLatched = false;
-                } else if (guestBt || latchedDisconnect) {
-                    isolationLatched = true;
+                hostA2dpAddress = normHost;
+                if (normHost == null) {
+                    isolatedAddress = null;
+                } else if (guestBt) {
+                    isolatedAddress = normGuest != null ? normGuest : normHost;
+                } else if (normLatched != null && normLatched.equals(normHost)) {
+                    isolatedAddress = normLatched;
+                } else if (isolatedAddress != null && !isolatedAddress.equals(normHost)) {
+                    // Android switched directly to another headset without an empty-route callback.
+                    isolatedAddress = null;
                 }
             }
             boolean nowIsolated = isolated();
@@ -87,14 +105,15 @@ final class VolumeSync {
         }
 
         /**
-         * Records a single identifiable pre-transition speaker level that may still be in
-         * flight when macOS Speaker is seeded with Android's live speaker volume, expiring
-         * after {@link #STALE_ECHO_WINDOW_MS}. Any other level (including immediate mute or
-         * user volume changes) is preserved immediately.
+         * Records a single identifiable non-zero pre-transition speaker level that may still
+         * be in flight when macOS Speaker is seeded with Android's live speaker volume,
+         * expiring after {@link #STALE_ECHO_WINDOW_MS}. Zero-volume / mute records are never
+         * armed or suppressed so an immediate mute or return to zero always applies.
          */
         synchronized void onSeededAfterTransition(float priorGuestLevel, float seedLevel,
                                                   int maxVolume, long nowMs) {
-            if (priorGuestLevel >= 0f && hasChanged(priorGuestLevel, seedLevel, maxVolume)) {
+            if (priorGuestLevel > 0f && toStep(priorGuestLevel, maxVolume) > 0
+                    && hasChanged(priorGuestLevel, seedLevel, maxVolume)) {
                 expectedStaleLevel = priorGuestLevel;
                 staleExpiresAtMs = nowMs + STALE_ECHO_WINDOW_MS;
             } else {
@@ -108,9 +127,9 @@ final class VolumeSync {
         }
 
         /**
-         * Consumes a single exact-match pre-transition stale echo within the transition
-         * window. Once the window expires or any non-matching update arrives, the
-         * expectation is cleared and false is returned so real user edits apply immediately.
+         * Consumes a single exact-match non-zero pre-transition stale echo within the
+         * transition window. Intentional zero-volume / mute records, expired windows, and
+         * non-matching updates always clear the expectation and return false.
          */
         synchronized boolean consumeStaleEcho(float guestLevel, int maxVolume, long nowMs) {
             if (expectedStaleLevel < 0f) return false;
@@ -118,6 +137,7 @@ final class VolumeSync {
             long expiresAt = staleExpiresAtMs;
             clearStaleExpectation();
             if (nowMs >= expiresAt) return false;
+            if (guestLevel <= 0f || toStep(guestLevel, maxVolume) == 0) return false;
             return !hasChanged(guestLevel, stale, maxVolume);
         }
     }

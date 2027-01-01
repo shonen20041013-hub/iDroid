@@ -22,15 +22,29 @@ STUBS = {
         public static final int PERMISSION_GRANTED = 0;
         public static final int PERMISSION_DENIED = -1;
     """,
+    "android.content.ContentResolver": """
+    """,
+    "android.provider.Settings": """
+        public static final class Global {
+            public static final String BOOT_COUNT = "boot_count";
+            public static int bootCount = 5;
+            public static int getInt(android.content.ContentResolver r, String name, int def) {
+                if (BOOT_COUNT.equals(name)) return bootCount;
+                return def;
+            }
+        }
+    """,
     "android.content.SharedPreferences": """
         interface Editor {
             Editor putString(String k, String v);
             Editor putLong(String k, long v);
+            Editor putInt(String k, int v);
             Editor remove(String k);
             void apply();
         }
         String getString(String k, String def);
         long getLong(String k, long def);
+        int getInt(String k, int def);
         Editor edit();
     """,
     "android.content.Context": """
@@ -40,6 +54,7 @@ STUBS = {
         public java.util.Map<String, Object> prefsStore = new java.util.HashMap<>();
         public BroadcastReceiver lastWatcher;
         public int advertisePermission = android.content.pm.PackageManager.PERMISSION_GRANTED;
+        public ContentResolver getContentResolver() { return new ContentResolver(); }
         public int checkSelfPermission(String p) {
             if (android.Manifest.permission.BLUETOOTH_ADVERTISE.equals(p)) return advertisePermission;
             return android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -55,10 +70,15 @@ STUBS = {
                     Object v = prefsStore.get(k);
                     return v instanceof Long ? (Long) v : def;
                 }
+                public int getInt(String k, int def) {
+                    Object v = prefsStore.get(k);
+                    return v instanceof Integer ? (Integer) v : def;
+                }
                 public Editor edit() {
                     return new Editor() {
                         public Editor putString(String k, String v) { prefsStore.put(k, v); return this; }
                         public Editor putLong(String k, long v) { prefsStore.put(k, v); return this; }
+                        public Editor putInt(String k, int v) { prefsStore.put(k, v); return this; }
                         public Editor remove(String k) { prefsStore.remove(k); return this; }
                         public void apply() {}
                     };
@@ -738,9 +758,41 @@ public final class PairingReplay {
         macPairing3.setLink(new BluetoothLink());
         check(sharedPrefs.get("mac_manual_disconnected") == null,
                 "recreation after physical disconnect must clear persisted manual Disconnect lock");
+
+        // 8c: Device reboot where new uptime EXCEEDS the saved disconnect timestamp (e.g.
+        //     disconnected 5 min after boot 5, rebooted to boot 6, opened 10 min after boot 6
+        //     with the same headset reconnected): BOOT_COUNT change must discard the old latch
+        //     and allow automatic reconnection.
+        BluetoothOutput.activeDevice = new android.bluetooth.BluetoothDevice();
+        android.os.SystemClock.now = 300_000L; // 5 min after boot 5
+        android.provider.Settings.Global.bootCount = 5;
+        BluetoothOutput.lastListener.onEnded(BluetoothOutput.lastInstance, BluetoothOutput.lastDevice, true);
+        check(sharedPrefs.get("mac_manual_disconnected") != null
+                && Integer.valueOf(5).equals(sharedPrefs.get("mac_manual_disconnect_boot")),
+                "manual disconnect must persist current BOOT_COUNT");
+        // Reboot to boot 6; new uptime (600_000 ms) is strictly greater than savedAt (300_000 ms).
+        android.provider.Settings.Global.bootCount = 6;
+        android.os.SystemClock.now = 600_000L;
+        Activity afterReboot = new Activity();
+        afterReboot.prefsStore = sharedPrefs;
+        BluetoothPairing macPairingReboot = new BluetoothPairing(afterReboot, () -> 6);
+        BluetoothLink rebootLink = new BluetoothLink();
+        macPairingReboot.focus(true);
+        Handler.delayed.clear();
+        Handler.delays.clear();
+        macPairingReboot.setLink(rebootLink);
+        check(!macPairingReboot.hasActiveManualDisconnect()
+                && sharedPrefs.get("mac_manual_disconnected") == null
+                && sharedPrefs.get("mac_manual_disconnect_boot") == null,
+                "BOOT_COUNT change must discard persisted manual Disconnect even when new uptime > savedAt");
+        check(Handler.hasDelay(450L),
+                "discarded stale reboot latch must allow automatic macOS reconnect for reconnected headset");
+        macPairingReboot.stopAll();
+        Handler.delayed.clear();
+        Handler.delays.clear();
+
         macPairing.stopAll();
         macPairing2.stopAll();
-        BluetoothOutput.activeDevice = new android.bluetooth.BluetoothDevice();
 
         // 9: Fresh SSP authorization strictly requires a matching reported device AND user input
         //    after that report (including hostConnecting). Test all cases separately.
