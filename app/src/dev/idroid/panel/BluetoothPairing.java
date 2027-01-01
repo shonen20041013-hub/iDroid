@@ -36,6 +36,8 @@ final class BluetoothPairing extends BroadcastReceiver {
     private static final String TAG = "iDroidCarPlay";
     private static final String PREF_BLUETOOTH = "bluetooth";
     private static final String KEY_MAC_LAST_AUDIO = "mac_last_audio";
+    private static final String KEY_MAC_MANUAL_DISCONNECTED = "mac_manual_disconnected";
+    private static final String KEY_MAC_MANUAL_DISCONNECT_AT = "mac_manual_disconnect_at";
     private static final String ACTION_A2DP_ACTIVE_DEVICE_CHANGED =
             "android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED";
     static final int PERMISSION = 74, DISCOVERABLE = 75;
@@ -59,7 +61,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     private int boot, pending;
     private BluetoothLink macLink;
     private String lastMacAudioAddress;
-    private boolean macAudioAddressLoaded;
+    private boolean macPrefsLoaded;
     private String manualDisconnectedAddress;
     private long manualDisconnectAtMs;
     private BroadcastReceiver macHostWatcher;
@@ -71,24 +73,58 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     // MainActivity constructs BluetoothPower/BluetoothPairing as a field initializer before
     // Activity.attachBaseContext(). Defer SharedPreferences reads until the Activity is attached.
-    private void loadLastMacAudioAddressIfNeeded() {
-        if (macAudioAddressLoaded) return;
+    private void loadMacPrefsIfNeeded() {
+        if (macPrefsLoaded) return;
         try {
             android.content.SharedPreferences prefs =
                     activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE);
             if (prefs != null) {
                 lastMacAudioAddress = prefs.getString(KEY_MAC_LAST_AUDIO, null);
-                macAudioAddressLoaded = true;
+                String latched = prefs.getString(KEY_MAC_MANUAL_DISCONNECTED, null);
+                long savedAt = prefs.getLong(KEY_MAC_MANUAL_DISCONNECT_AT, 0L);
+                long now = SystemClock.elapsedRealtime();
+                // elapsedRealtime resets across device reboots (and no physical BR/EDR link
+                // survives a reboot), so discard a stale timestamp from a prior boot.
+                if (latched != null && savedAt > now) {
+                    manualDisconnectedAddress = null;
+                    manualDisconnectAtMs = 0L;
+                    prefs.edit()
+                            .remove(KEY_MAC_MANUAL_DISCONNECTED)
+                            .remove(KEY_MAC_MANUAL_DISCONNECT_AT)
+                            .apply();
+                } else {
+                    manualDisconnectedAddress = latched;
+                    manualDisconnectAtMs = savedAt > 0L ? savedAt : 0L;
+                }
+                macPrefsLoaded = true;
             }
         } catch (RuntimeException ignored) { }
     }
 
     private void saveLastMacAudioAddress(String address) {
         lastMacAudioAddress = address;
-        macAudioAddressLoaded = true;
+        macPrefsLoaded = true;
         try {
             activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE)
                     .edit().putString(KEY_MAC_LAST_AUDIO, address).apply();
+        } catch (RuntimeException ignored) { }
+    }
+
+    private void setManualDisconnectedAddress(String address, long atMs) {
+        manualDisconnectedAddress = address;
+        manualDisconnectAtMs = address != null ? atMs : 0L;
+        macPrefsLoaded = true;
+        try {
+            android.content.SharedPreferences.Editor ed =
+                    activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE).edit();
+            if (address != null) {
+                ed.putString(KEY_MAC_MANUAL_DISCONNECTED, address);
+                ed.putLong(KEY_MAC_MANUAL_DISCONNECT_AT, atMs);
+            } else {
+                ed.remove(KEY_MAC_MANUAL_DISCONNECTED);
+                ed.remove(KEY_MAC_MANUAL_DISCONNECT_AT);
+            }
+            ed.apply();
         } catch (RuntimeException ignored) { }
     }
 
@@ -101,11 +137,38 @@ final class BluetoothPairing extends BroadcastReceiver {
         return dev != null && isManualDisconnected(dev.getAddress());
     }
 
+    /** True while an explicit macOS Disconnect is still latched for Android's active A2DP headset. */
+    boolean hasActiveManualDisconnect() {
+        if (Build.VERSION.SDK_INT < 37 || Device.current(activity) != Device.MAC) return false;
+        loadMacPrefsIfNeeded();
+        if (manualDisconnectedAddress == null) return false;
+        BluetoothAdapter adapter = BluetoothLink.adapter(activity);
+        if (adapter == null) return false;
+        BluetoothDevice active = BluetoothOutput.active(activity, adapter);
+        return active != null && active.getAddress().equalsIgnoreCase(manualDisconnectedAddress);
+    }
+
+    private void reconcileManualDisconnect(BluetoothAdapter adapter, BluetoothDevice active) {
+        if (manualDisconnectedAddress == null) return;
+        if (active != null && active.getAddress().equalsIgnoreCase(manualDisconnectedAddress)) return;
+        boolean stillConnected = false;
+        if (Build.VERSION.SDK_INT >= 37) {
+            try {
+                BluetoothDevice latched = adapter.getRemoteDevice(manualDisconnectedAddress);
+                stillConnected = latched != null && latched.isConnected(BluetoothDevice.TRANSPORT_BREDR);
+            } catch (RuntimeException ignored) { }
+        }
+        if (!stillConnected) {
+            Log.i("iDroidBluetooth", "Latched headset physically disconnected -> clearing manual Disconnect lock");
+            setManualDisconnectedAddress(null, 0L);
+        }
+    }
+
     void setLink(BluetoothLink link) {
         this.macLink = link;
         if (Device.current(activity) != Device.MAC) return;
         if (link != null) {
-            loadLastMacAudioAddressIfNeeded();
+            loadMacPrefsIfNeeded();
             ensureMacHostWatcher();
             checkMacAutoReconnect();
         } else {
@@ -120,11 +183,13 @@ final class BluetoothPairing extends BroadcastReceiver {
     private void checkMacAutoReconnect() {
         if (Build.VERSION.SDK_INT < 37 || Device.current(activity) != Device.MAC
                 || !focused || output != null || peer != null) return;
-        loadLastMacAudioAddressIfNeeded();
-        if (macLink == null || lastMacAudioAddress == null || isManualDisconnected(lastMacAudioAddress)) return;
+        loadMacPrefsIfNeeded();
+        if (macLink == null) return;
         BluetoothAdapter adapter = BluetoothLink.adapter(activity);
         if (adapter == null) return;
         BluetoothDevice active = BluetoothOutput.active(activity, adapter);
+        reconcileManualDisconnect(adapter, active);
+        if (lastMacAudioAddress == null || isManualDisconnected(lastMacAudioAddress)) return;
         if (active != null && active.getAddress().equalsIgnoreCase(lastMacAudioAddress)) {
             Log.i("iDroidBluetooth", "Active host A2DP matches paired macOS headset -> scheduling reconnect");
             scheduleMacAutoReconnect(active, 0);
@@ -144,9 +209,10 @@ final class BluetoothPairing extends BroadcastReceiver {
                         BluetoothInquiry.noteHostActivity(12_000);
                     } else if (st == BluetoothProfile.STATE_DISCONNECTED) {
                         BluetoothInquiry.noteHostActivity(8_000);
+                        loadMacPrefsIfNeeded();
                         if (isManualDisconnected(dev)) {
                             Log.i("iDroidBluetooth", "Host A2DP disconnected -> clearing manual Disconnect lock");
-                            manualDisconnectedAddress = null;
+                            setManualDisconnectedAddress(null, 0L);
                         }
                         cancelMacReconnect();
                         if (output != null && output.isDevice(dev)) {
@@ -155,7 +221,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                         }
                     } else if (st == BluetoothProfile.STATE_CONNECTED) {
                         BluetoothInquiry.noteHostActivity(12_000);
-                        loadLastMacAudioAddressIfNeeded();
+                        loadMacPrefsIfNeeded();
                         if (lastMacAudioAddress != null
                                 && dev.getAddress().equalsIgnoreCase(lastMacAudioAddress)
                                 && !isManualDisconnected(dev)
@@ -166,7 +232,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                     }
                 } else if (ACTION_A2DP_ACTIVE_DEVICE_CHANGED.equals(action)) {
                     BluetoothInquiry.noteHostActivity(12_000);
-                    loadLastMacAudioAddressIfNeeded();
+                    loadMacPrefsIfNeeded();
                     if (lastMacAudioAddress != null
                             && dev.getAddress().equalsIgnoreCase(lastMacAudioAddress)
                             && !isManualDisconnected(dev)
@@ -185,9 +251,10 @@ final class BluetoothPairing extends BroadcastReceiver {
                             BluetoothDevice.TRANSPORT_AUTO);
                     if (transport == BluetoothDevice.TRANSPORT_BREDR || transport == BluetoothDevice.TRANSPORT_AUTO) {
                         BluetoothInquiry.noteHostActivity(8_000);
+                        loadMacPrefsIfNeeded();
                         if (isManualDisconnected(dev)) {
                             Log.i("iDroidBluetooth", "Host ACL disconnected -> clearing manual Disconnect lock");
-                            manualDisconnectedAddress = null;
+                            setManualDisconnectedAddress(null, 0L);
                         }
                         cancelMacReconnect();
                         if (output != null && output.isDevice(dev)) {
@@ -273,6 +340,7 @@ final class BluetoothPairing extends BroadcastReceiver {
             close(socket);
             return;
         }
+        loadMacPrefsIfNeeded();
         BluetoothAdapter adapter = BluetoothLink.adapter(activity);
         if (adapter == null || !activity.hasWindowFocus()) {
             Log.i("iDroidBluetooth", "Incoming audio reconnect skipped: adapter=" + (adapter != null)
@@ -384,6 +452,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         boolean recent = audio.recentWindow(request, requestedAt, clickWindowMs);
         String reqAddr = null;
         if (mac && request.length == 7) {
+            loadMacPrefsIfNeeded();
             try {
                 reqAddr = MacAddress.fromBytes(Arrays.copyOfRange(request, 1, 7)).toString().toUpperCase(java.util.Locale.ROOT);
             } catch (IllegalArgumentException ignored) { }
@@ -395,12 +464,11 @@ final class BluetoothPairing extends BroadcastReceiver {
                 close(socket);
                 return;
             }
-            Log.i("iDroidBluetooth", "Classic select: fresh user tap cleared manual Disconnect lock");
-            manualDisconnectedAddress = null;
+            Log.i("iDroidBluetooth", "Classic select: fresh user tap allowed past manual Disconnect lock");
         }
         boolean allowMacResume = false;
         if (Build.VERSION.SDK_INT >= 37 && mac && !recent && reqAddr != null) {
-            loadLastMacAudioAddressIfNeeded();
+            loadMacPrefsIfNeeded();
             if (reqAddr.equalsIgnoreCase(lastMacAudioAddress)
                     && !isManualDisconnected(reqAddr) && focused && output == null) {
                 BluetoothAdapter adapter = BluetoothLink.adapter(activity);
@@ -418,7 +486,7 @@ final class BluetoothPairing extends BroadcastReceiver {
             close(socket);
             return;
         }
-        boolean routed = audio.routed(request, requestedAt);
+        boolean routed = audio.routedWindow(request, requestedAt, clickWindowMs);
         BluetoothCarPlay.Session incoming = null;
         try {
             if (carInquiry != null && activity.hasWindowFocus()
@@ -466,7 +534,9 @@ final class BluetoothPairing extends BroadcastReceiver {
             int ks = BluetoothOutput.keySize(activity, saved);
             if (ks == 0) {
                 String why = BluetoothOutput.describeKeySizeFailure(activity, saved);
-                boolean hostConnecting = mac && recent && saved != null
+                // Fresh SSP via the hostConnecting route-wait path requires a matching
+                // reported device with user input after that report (routed).
+                boolean hostConnecting = mac && routed && saved != null
                         && saved.getBondState() == BluetoothDevice.BOND_BONDED
                         && (adapter.getProfileConnectionState(BluetoothProfile.A2DP)
                                 == BluetoothProfile.STATE_CONNECTING
@@ -496,10 +566,10 @@ final class BluetoothPairing extends BroadcastReceiver {
             }
             Log.i("iDroidBluetooth", "Classic select: active A2DP device ready (keySize=" + ks + " routed=" + routed + ")");
             selected = bonded = saved;
-            // Requests admitted without fresh user input (allowMacResume) must strictly
-            // use saved link-key resume ('R'). Only an explicit user selection may create
-            // a new guest association via SSP.
-            resume = !recent || (!mac && !routed);
+            // Fresh SSP requires a matching route report followed by user input (routed).
+            // All other existing Android bonds (including allowMacResume, unrelated input,
+            // or input before a route report) strictly require saved link-key resume ('R').
+            resume = !routed;
             listen(10);
             offer();
         } catch (RuntimeException unavailable) {
@@ -785,7 +855,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                         final BluetoothDevice activeDevice = bonded;
                         if (Device.current(activity) == Device.MAC && car == null && activeDevice != null) {
                             saveLastMacAudioAddress(activeDevice.getAddress());
-                            manualDisconnectedAddress = null;
+                            setManualDisconnectedAddress(null, 0L);
                             cancelMacReconnect();
                         }
                         BluetoothOutput sink = new BluetoothOutput(activity, activeDevice, peer, car,
@@ -809,8 +879,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     private void onOutputEnded(BluetoothOutput ended, BluetoothDevice dev, boolean manual) {
         if (output == ended) output = null;
         if (manual && dev != null && Device.current(activity) == Device.MAC) {
-            manualDisconnectedAddress = dev.getAddress();
-            manualDisconnectAtMs = SystemClock.elapsedRealtime();
+            setManualDisconnectedAddress(dev.getAddress(), SystemClock.elapsedRealtime());
             cancelMacReconnect();
             Log.i("iDroidBluetooth", "Manual Disconnect latched");
         }

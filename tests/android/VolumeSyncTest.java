@@ -58,42 +58,72 @@ public final class VolumeSyncTest {
         check(VolumeSync.toStep(-0.5f, max15) == 0, "negative volume clamps to 0");
         check(VolumeSync.toStep(1.5f, max15) == max15, "volume > 1 clamps to maxVolume");
 
-        // macOS speaker isolation decouples physical Android A2DP from guest ACL teardown.
+        // Host-only Android Bluetooth headsets on API 36 (unsupported) and on API 37 before
+        // any macOS guest pairing/session must NOT pin iDroid Speakers or disable volume sync.
         VolumeSync.MacSpeakerSync macSync = new VolumeSync.MacSpeakerSync();
         check(!macSync.isolated(), "macOS speaker starts unisolated");
-        check(!macSync.updateRoutes(true, true) && macSync.isolated(),
+        check(!macSync.updateRoutes(false, false, true) && !macSync.isolated(),
+                "API 36 host-only A2DP headset keeps normal Android routing");
+        check(!macSync.updateRoutes(true, false, true) && !macSync.isolated(),
+                "API 37 host-only A2DP headset before guest pairing keeps normal routing");
+
+        // Once a supported macOS Bluetooth audio session activates, isolation latches.
+        check(!macSync.updateRoutes(true, true, true) && macSync.isolated(),
                 "active guest ACL + host A2DP isolates macOS speaker");
         // Manual macOS Disconnect drops guest ACL while Android keeps physical A2DP:
         // macOS iDroid Speakers must remain pinned and decoupled (no return to speaker sync).
-        check(!macSync.updateRoutes(false, true) && macSync.isolated(),
+        check(!macSync.updateRoutes(true, false, true) && macSync.isolated(),
                 "manual macOS Disconnect with physical A2DP still connected keeps speaker isolated");
         // Once Android's physical A2DP disconnects too, isolation ends cleanly.
-        check(macSync.updateRoutes(false, false) && !macSync.isolated(),
+        check(macSync.updateRoutes(true, false, false) && !macSync.isolated(),
                 "physical A2DP disconnect ends isolation and returns to speaker sync");
+        // A later host-only headset (never paired to macOS) must again remain unisolated.
+        check(!macSync.updateRoutes(true, false, true) && !macSync.isolated(),
+                "subsequent host-only headset after physical disconnect stays unisolated");
+        check(!macSync.updateRoutes(true, false, false) && !macSync.isolated(),
+                "clearing subsequent host-only headset does not emit spurious return");
+
+        // Activity recreation while a guest-only manual Disconnect is latched on physical A2DP
+        // preserves isolation until physical A2DP disconnects.
+        VolumeSync.MacSpeakerSync recreatedSync = new VolumeSync.MacSpeakerSync();
+        check(!recreatedSync.updateRoutes(true, false, true, true) && recreatedSync.isolated(),
+                "latched manual Disconnect restores speaker isolation across recreation");
+        check(recreatedSync.updateRoutes(true, false, false, false) && !recreatedSync.isolated(),
+                "physical A2DP disconnect clears restored isolation");
 
         // Reverse teardown order (physical A2DP removed just before guest ACL stops).
-        check(!macSync.updateRoutes(true, true) && macSync.isolated(),
+        check(!macSync.updateRoutes(true, true, true) && macSync.isolated(),
                 "re-entering isolation on reconnect");
-        check(!macSync.updateRoutes(true, false) && macSync.isolated(),
+        check(!macSync.updateRoutes(true, true, false) && macSync.isolated(),
                 "guest ACL still active keeps isolation until BluetoothOutput finishes stopping");
-        check(macSync.updateRoutes(false, false) && !macSync.isolated(),
+        check(macSync.updateRoutes(true, false, false) && !macSync.isolated(),
                 "final guest ACL stop completes return to speaker sync");
 
         // Immediate mute / manual volume adjustment right after route switch must never be swallowed.
-        macSync.onSeededAfterTransition(0.75f, 0.50f, max15);
-        check(!macSync.consumeStaleEcho(0f, max15),
+        long t0 = 10_000L;
+        macSync.onSeededAfterTransition(0.75f, 0.50f, max15, t0);
+        check(!macSync.consumeStaleEcho(0f, max15, t0 + 50L),
                 "immediate mute right after route transition is preserved");
         // Once a real user adjustment arrives, the stale expectation is cleared even if
-        // the user later raises volume back to 0.75f.
-        check(!macSync.consumeStaleEcho(0.75f, max15),
+        // the user later raises volume back to 0.75f within the window.
+        check(!macSync.consumeStaleEcho(0.75f, max15, t0 + 100L),
                 "later intentional adjustment to prior level is preserved");
 
         // A single in-flight echo of the exact pre-transition speaker level is dropped once.
-        macSync.onSeededAfterTransition(0.75f, 0.50f, max15);
-        check(macSync.consumeStaleEcho(0.75f, max15),
-                "single in-flight pre-transition echo is suppressed");
-        check(!macSync.consumeStaleEcho(0.75f, max15),
+        macSync.onSeededAfterTransition(0.75f, 0.50f, max15, t0);
+        check(macSync.consumeStaleEcho(0.75f, max15, t0 + 50L),
+                "single in-flight pre-transition echo within window is suppressed");
+        check(!macSync.consumeStaleEcho(0.75f, max15, t0 + 100L),
                 "second update at same level is treated as intentional user change");
+
+        // When no echo arrives (guest applies host seed without echoing back), the stale
+        // expectation expires promptly so later selecting the prior level (including 0) applies.
+        macSync.onSeededAfterTransition(0f, 0.50f, max15, t0);
+        check(!macSync.consumeStaleEcho(0f, max15, t0 + VolumeSync.MacSpeakerSync.STALE_ECHO_WINDOW_MS),
+                "selecting prior mute (0) after window expires with no echo is preserved");
+        macSync.onSeededAfterTransition(0.75f, 0.50f, max15, t0);
+        check(!macSync.consumeStaleEcho(0.75f, max15, t0 + VolumeSync.MacSpeakerSync.STALE_ECHO_WINDOW_MS + 100L),
+                "selecting prior non-zero level after window expires with no echo is preserved");
         System.out.println("VolumeSyncTest passed");
     }
 }

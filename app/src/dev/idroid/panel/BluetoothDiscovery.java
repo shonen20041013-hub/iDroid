@@ -259,7 +259,11 @@ final class BluetoothDiscovery {
         }
 
         synchronized boolean routed(byte[] request, long now) {
-            return recent(request, now) && routedAt > 0 && input > routedAt
+            return routedWindow(request, now, 2000);
+        }
+
+        synchronized boolean routedWindow(byte[] request, long now, long maxAgeMs) {
+            return recentWindow(request, now, maxAgeMs) && routedAt > 0 && input > routedAt
                     && now - routedLastAt < 45_000 && address(request, 1) == routed;
         }
 
