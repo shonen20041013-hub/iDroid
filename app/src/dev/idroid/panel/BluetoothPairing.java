@@ -59,6 +59,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     private int boot, pending;
     private BluetoothLink macLink;
     private String lastMacAudioAddress;
+    private boolean macAudioAddressLoaded;
     private String manualDisconnectedAddress;
     private long manualDisconnectAtMs;
     private BroadcastReceiver macHostWatcher;
@@ -66,14 +67,25 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     BluetoothPairing(Activity activity) {
         this.activity = activity;
+    }
+
+    // MainActivity constructs BluetoothPower/BluetoothPairing as a field initializer before
+    // Activity.attachBaseContext(). Defer SharedPreferences reads until the Activity is attached.
+    private void loadLastMacAudioAddressIfNeeded() {
+        if (macAudioAddressLoaded) return;
         try {
-            lastMacAudioAddress = activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE)
-                    .getString(KEY_MAC_LAST_AUDIO, null);
+            android.content.SharedPreferences prefs =
+                    activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE);
+            if (prefs != null) {
+                lastMacAudioAddress = prefs.getString(KEY_MAC_LAST_AUDIO, null);
+                macAudioAddressLoaded = true;
+            }
         } catch (RuntimeException ignored) { }
     }
 
     private void saveLastMacAudioAddress(String address) {
         lastMacAudioAddress = address;
+        macAudioAddressLoaded = true;
         try {
             activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE)
                     .edit().putString(KEY_MAC_LAST_AUDIO, address).apply();
@@ -93,6 +105,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         this.macLink = link;
         if (Device.current(activity) != Device.MAC) return;
         if (link != null) {
+            loadLastMacAudioAddressIfNeeded();
             ensureMacHostWatcher();
             checkMacAutoReconnect();
         } else {
@@ -107,6 +120,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     private void checkMacAutoReconnect() {
         if (Build.VERSION.SDK_INT < 37 || Device.current(activity) != Device.MAC
                 || !focused || output != null || peer != null) return;
+        loadLastMacAudioAddressIfNeeded();
         if (macLink == null || lastMacAudioAddress == null || isManualDisconnected(lastMacAudioAddress)) return;
         BluetoothAdapter adapter = BluetoothLink.adapter(activity);
         if (adapter == null) return;
@@ -141,6 +155,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                         }
                     } else if (st == BluetoothProfile.STATE_CONNECTED) {
                         BluetoothInquiry.noteHostActivity(12_000);
+                        loadLastMacAudioAddressIfNeeded();
                         if (lastMacAudioAddress != null
                                 && dev.getAddress().equalsIgnoreCase(lastMacAudioAddress)
                                 && !isManualDisconnected(dev)
@@ -151,6 +166,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                     }
                 } else if (ACTION_A2DP_ACTIVE_DEVICE_CHANGED.equals(action)) {
                     BluetoothInquiry.noteHostActivity(12_000);
+                    loadLastMacAudioAddressIfNeeded();
                     if (lastMacAudioAddress != null
                             && dev.getAddress().equalsIgnoreCase(lastMacAudioAddress)
                             && !isManualDisconnected(dev)
@@ -383,13 +399,15 @@ final class BluetoothPairing extends BroadcastReceiver {
             manualDisconnectedAddress = null;
         }
         boolean allowMacResume = false;
-        if (Build.VERSION.SDK_INT >= 37 && mac && !recent && reqAddr != null
-                && reqAddr.equalsIgnoreCase(lastMacAudioAddress)
-                && !isManualDisconnected(reqAddr) && focused && output == null) {
-            BluetoothAdapter adapter = BluetoothLink.adapter(activity);
-            if (adapter != null) {
-                BluetoothDevice saved = adapter.getRemoteDevice(Arrays.copyOfRange(request, 1, 7));
-                allowMacResume = saved != null && BluetoothOutput.keySize(activity, saved) > 0;
+        if (Build.VERSION.SDK_INT >= 37 && mac && !recent && reqAddr != null) {
+            loadLastMacAudioAddressIfNeeded();
+            if (reqAddr.equalsIgnoreCase(lastMacAudioAddress)
+                    && !isManualDisconnected(reqAddr) && focused && output == null) {
+                BluetoothAdapter adapter = BluetoothLink.adapter(activity);
+                if (adapter != null) {
+                    BluetoothDevice saved = adapter.getRemoteDevice(Arrays.copyOfRange(request, 1, 7));
+                    allowMacResume = saved != null && BluetoothOutput.keySize(activity, saved) > 0;
+                }
             }
         }
         if ((!recent && !allowMacResume) || pending != 0 || !focused || selected != null || offered) {
@@ -448,7 +466,7 @@ final class BluetoothPairing extends BroadcastReceiver {
             int ks = BluetoothOutput.keySize(activity, saved);
             if (ks == 0) {
                 String why = BluetoothOutput.describeKeySizeFailure(activity, saved);
-                boolean hostConnecting = mac && saved != null
+                boolean hostConnecting = mac && recent && saved != null
                         && saved.getBondState() == BluetoothDevice.BOND_BONDED
                         && (adapter.getProfileConnectionState(BluetoothProfile.A2DP)
                                 == BluetoothProfile.STATE_CONNECTING
@@ -478,9 +496,10 @@ final class BluetoothPairing extends BroadcastReceiver {
             }
             Log.i("iDroidBluetooth", "Classic select: active A2DP device ready (keySize=" + ks + " routed=" + routed + ")");
             selected = bonded = saved;
-            // On macOS allow either cached link-key resume (0x040b) or fresh SSP (0x040c)
-            // when clicking Connect in My Devices / info sheet.
-            resume = !mac && !routed;
+            // Requests admitted without fresh user input (allowMacResume) must strictly
+            // use saved link-key resume ('R'). Only an explicit user selection may create
+            // a new guest association via SSP.
+            resume = !recent || (!mac && !routed);
             listen(10);
             offer();
         } catch (RuntimeException unavailable) {

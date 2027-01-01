@@ -50,11 +50,15 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     private static final class TrackHandle {
         final AudioTrack track;
         int refs = 1;  // owned by BluetoothOutput.track until retired by pause()
+        boolean routed;  // true once AudioFlinger confirmed exclusive routing to target headset
 
         TrackHandle(AudioTrack track) {
             this.track = track;
         }
     }
+
+    private static final long ROUTE_WAIT_MS = 100;
+    private static final long ROUTE_POLL_MS = 5;
 
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
     private static final String EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE";
@@ -162,6 +166,16 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         return result;
     }
 
+    /** Whether Android currently exposes any physical Bluetooth A2DP media output route. */
+    static boolean hasHostA2dpOutput(Context context) {
+        AudioManager manager = context == null ? null : context.getSystemService(AudioManager.class);
+        if (manager == null) return false;
+        for (AudioDeviceInfo info : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (info.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) return true;
+        }
+        return false;
+    }
+
     static BluetoothDevice active(Context context, BluetoothAdapter adapter) {
         AudioDeviceInfo info = port(context);
         if (info == null) return null;
@@ -247,7 +261,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     @Override public void run() {
         BluetoothAapChannel aap = null;
         int applePid = 0;
-        if (car == null && Build.VERSION.SDK_INT >= 37) {
+        if (mac && car == null && Build.VERSION.SDK_INT >= 37) {
             applePid = BluetoothAapChannel.inferAppleProductId(device);
             if (applePid != 0) {
                 aap = new BluetoothAapChannel(device);
@@ -434,7 +448,9 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
                 // hands off to Wi-Fi CarPlay and drops RFCOMM, drop back to 250 ms to avoid
                 // 100 Hz idle wakeups while the virtual ACL stays open.
                 if (Os.poll(fds, rfcommLive ? 10 : 250) == 0) continue;
-                if (p.revents != OsConstants.POLLIN) {
+                // On SOCK_SEQPACKET a peer write followed by immediate close can surface
+                // POLLIN | POLLHUP together; drain readable packets before treating hangup as EOF.
+                if ((p.revents & OsConstants.POLLIN) == 0) {
                     Log.i("iDroidBluetooth", "BluetoothOutput stopping: poll revents=0x"
                             + Integer.toHexString(p.revents));
                     break;
@@ -524,25 +540,31 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
             handle = track;
             handle.refs++;
         }
-        // The preferred device is only a hint. Verify the actual routes
-        // for every batch once AudioFlinger has routed the track.
+        // The preferred device is only a hint. Verify exclusive routing to the
+        // target headset before writing every batch.
         try {
             AudioTrack player = handle.track;
             List<AudioDeviceInfo> routes = player.getRoutedDevices();
-            if (!routes.isEmpty()) {
-                boolean routedToDevice = false;
-                for (AudioDeviceInfo r : routes) {
-                    if (matches(r, device)) {
-                        routedToDevice = true;
+            if (routes.isEmpty() && !handle.routed) {
+                // AudioFlinger can briefly report an empty route list right after play()
+                // before the mixer attaches the stream. Bound-wait while the target A2DP
+                // port remains present; never write guest PCM until exclusive routing is confirmed.
+                long deadlineNs = System.nanoTime() + ROUTE_WAIT_MS * 1_000_000L;
+                while (routes.isEmpty() && !stopped && matches(port(context), device)
+                        && System.nanoTime() < deadlineNs) {
+                    try { Thread.sleep(ROUTE_POLL_MS); }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         break;
                     }
+                    routes = player.getRoutedDevices();
                 }
-                if (!routedToDevice) {
-                    throw new IOException("AudioTrack routed away from A2DP device (routes=" + routes.size() + ")");
-                }
-            } else if (!matches(port(context), device)) {
-                throw new IOException("A2DP output port disappeared before AudioTrack routed");
             }
+            if (routes.size() != 1 || !matches(routes.get(0), device)) {
+                throw new IOException("AudioTrack not exclusively routed to A2DP device (routes="
+                        + routes.size() + ")");
+            }
+            handle.routed = true;
             if (stopped) throw new IOException("BluetoothOutput stopped during play");
             int written = player.write(samples, 0, count);
             if (written != count) throw new IOException("AudioTrack.write returned " + written + " != " + count);

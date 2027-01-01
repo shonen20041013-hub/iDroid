@@ -1765,10 +1765,7 @@ public class MainActivity extends Activity {
         sound = startSound;
         if (mac) {
             BluetoothOutput.setActiveListener(this::onMacBluetoothAudioActiveChanged);
-            if (BluetoothOutput.isMacAudioActive()) {
-                startSound.setMacBluetoothActive(this, true);
-                if (guestVolume >= 0) startSound.setPinnedSpeakerVolume(guestVolume);
-            }
+            syncMacSpeakerIsolation(BluetoothOutput.isMacAudioActive());
         }
         syncGuestDisplay();
         if (!watch) {
@@ -1968,9 +1965,10 @@ public class MainActivity extends Activity {
             panel.sampleFrames();
             syncDisplayRefreshRate();
             if (bootHelp != null && resumed && !isInPictureInPictureMode()) bootHelp.update();
-            if (mac && BluetoothOutput.isMacAudioActive()) {
-                // BluetoothOutput's AVRCP channel owns Android bt_a2dp volume sync; never leak
-                // Bluetooth headset volume changes into iDroid Speakers (/dev/idroid-volume).
+            if (mac && macSpeakerSync.isolated()) {
+                // While either macOS Bluetooth audio (AVRCP) or Android's physical A2DP
+                // output is active, STREAM_MUSIC belongs to the Bluetooth headset; never
+                // leak headset volume changes into iDroid Speakers (/dev/idroid-volume).
                 volumeHandler.postDelayed(this, 1000);
                 return;
             }
@@ -1998,30 +1996,41 @@ public class MainActivity extends Activity {
         @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { update(); }
         private void update() {
             if (!watch && !mac && sound != null) sound.devicesChanged(MainActivity.this);
-            if (mac && sound != null && BluetoothOutput.isMacAudioActive())
-                sound.setMacBluetoothActive(MainActivity.this, true);
+            if (mac) syncMacSpeakerIsolation(BluetoothOutput.isMacAudioActive());
             if (watch) applyGuestVolume();
         }
     };
 
-    private volatile float macSeedVolume = -1f;
-    private volatile long macSeedAt;
+    private final VolumeSync.MacSpeakerSync macSpeakerSync = new VolumeSync.MacSpeakerSync();
 
     private void onMacBluetoothAudioActiveChanged(boolean btActive) {
+        if (!mac) return;
+        syncMacSpeakerIsolation(btActive);
+    }
+
+    /**
+     * Keeps macOS iDroid Speakers pinned to Android's built-in speaker and decoupled from
+     * Android STREAM_MUSIC whenever either the guest Bluetooth ACL or Android's physical
+     * A2DP media route is active. Unpins and realigns with Android's speaker volume only
+     * once both are gone.
+     */
+    private void syncMacSpeakerIsolation(boolean guestBtActive) {
+        boolean hostA2dp = BluetoothOutput.hasHostA2dpOutput(this);
+        boolean returnedToSpeaker = macSpeakerSync.updateRoutes(guestBtActive, hostA2dp);
+        boolean isolated = macSpeakerSync.isolated();
         AudioLink s = sound;
         if (s != null) {
-            s.setMacBluetoothActive(this, btActive);
-            if (btActive && guestVolume >= 0) s.setPinnedSpeakerVolume(guestVolume);
+            s.setMacBluetoothActive(this, isolated);
+            if (isolated && guestVolume >= 0) s.setPinnedSpeakerVolume(guestVolume);
         }
-        if (!btActive && mac && audio != null && maxVolume > 0) {
-            // Returning to speaker-only sync: align macOS Speaker with Android's current stream
-            // without overwriting Android's remembered speaker volume with a stale guest level.
+        if (returnedToSpeaker && audio != null && maxVolume > 0) {
+            float priorGuest = guestVolume;
             float cur = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+            macSpeakerSync.onSeededAfterTransition(priorGuest, cur, maxVolume);
             sentVolume = cur;
             saveSentVolume(cur);
             guestVolume = cur;
-            macSeedVolume = cur;
-            macSeedAt = android.os.SystemClock.uptimeMillis();
+            muteReplay = true;
             VolumeLink l = volume;
             if (l != null) l.set(cur);
         }
@@ -2055,17 +2064,19 @@ public class MainActivity extends Activity {
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */
     private void syncMacVolume() {
         volumeAtHide = -1;  // answered here: the phone's volume is the Mac's
-        if (BluetoothOutput.isMacAudioActive()) {
-            // BluetoothOutput AVRCP owns Android bt_a2dp volume; do not push bt_a2dp into Speaker.
-            muteReplay = true;
+        macSpeakerSync.updateRoutes(BluetoothOutput.isMacAudioActive(),
+                BluetoothOutput.hasHostA2dpOutput(this));
+        if (macSpeakerSync.isolated()) {
+            // Android STREAM_MUSIC is currently on a Bluetooth A2DP headset; keep Speaker
+            // decoupled and allow macOS's Speaker replay to populate the pinned speaker gain.
+            muteReplay = false;
             linkDecided = true;
             return;
         }
         float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+        macSpeakerSync.clearStaleExpectation();
         sentVolume = v;
         saveSentVolume(v);
-        macSeedVolume = v;
-        macSeedAt = android.os.SystemClock.uptimeMillis();
         // The Mac has just been seeded: the level the kernel kept from before the connection
         // is older than that seed and is not to be applied on top of it.
         muteReplay = true;
@@ -2127,26 +2138,24 @@ public class MainActivity extends Activity {
         } else if (muteReplay) {
             muteReplay = false;  // no replay came: a record of iOS's own is not one to drop
         }
-        guestVolume = v;
         if (mac) {
             AudioLink s = sound;
+            if (macSpeakerSync.isolated()) {
+                // While macOS Bluetooth audio or physical Android A2DP is active, VolumeLink
+                // only drives iDroid Speakers (pinned AudioLink track) and never touches bt_a2dp.
+                guestVolume = v;
+                if (s != null) s.setPinnedSpeakerVolume(v);
+                return;
+            }
+            if (!replay && macSpeakerSync.consumeStaleEcho(v, maxVolume)) {
+                // Drop a single in-flight echo of the pre-transition speaker level without
+                // suppressing real user adjustments (such as immediate mute or lower volume).
+                return;
+            }
+            guestVolume = v;
             if (s != null) s.setPinnedSpeakerVolume(v);
-            if (BluetoothOutput.isMacAudioActive()) {
-                // While macOS Bluetooth audio (AVRCP) is active, VolumeLink only drives
-                // iDroid Speakers (pinned AudioLink track) and must never touch bt_a2dp.
-                return;
-            }
-            if (!replay && macSeedVolume >= 0
-                    && android.os.SystemClock.uptimeMillis() - macSeedAt < 2500
-                    && VolumeSync.hasChanged(v, macSeedVolume, maxVolume)) {
-                // coreaudiod restores Speaker's saved DeviceSettings.plist value right after boot;
-                // preserve Android's live media volume and re-seed macOS Speaker instead.
-                guestVolume = macSeedVolume;
-                if (s != null) s.setPinnedSpeakerVolume(macSeedVolume);
-                VolumeLink l = volume;
-                if (l != null) l.set(macSeedVolume);
-                return;
-            }
+        } else {
+            guestVolume = v;
         }
         guestAt = android.os.SystemClock.uptimeMillis();
         float applied = VolumeSync.quantize(v, maxVolume);

@@ -47,40 +47,45 @@ final class BluetoothAapChannel implements BluetoothSink.AapBridge {
     static boolean supportsAap(BluetoothDevice device) {
         if (device == null || Build.VERSION.SDK_INT < 37) return false;
         try {
-            ParcelUuid[] uuids = device.getUuids();
-            if (uuids != null) {
-                for (ParcelUuid pu : uuids) {
-                    if (pu == null) continue;
-                    UUID u = pu.getUuid();
-                    if (AAP_UUID.equals(u) || AAP_UUID_REVERSED.equals(u)) return true;
-                }
-            }
-            String name = device.getName();
-            if (name != null) {
-                String lower = name.toLowerCase(Locale.ROOT);
-                if (lower.contains("airpods") || lower.contains("beats")) return true;
-            }
-        } catch (RuntimeException ignored) { }
+            return hasAapUuid(device.getUuids());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    static boolean hasAapUuid(ParcelUuid[] uuids) {
+        if (uuids == null) return false;
+        for (ParcelUuid pu : uuids) {
+            if (pu == null) continue;
+            UUID u = pu.getUuid();
+            if (AAP_UUID.equals(u) || AAP_UUID_REVERSED.equals(u)) return true;
+        }
         return false;
     }
 
     /**
      * Initial Apple PnP Product ID hint for SDP Device ID (0x1200) so macOS bluetoothd
-     * recognizes an Apple audio accessory and opens AACP on L2CAP PSM 0x1001. Once
-     * PSM 0x1001 connects, the real AirPods supplies its exact model over AAP.
+     * recognizes an Apple audio accessory and opens AACP on L2CAP PSM 0x1001. Requires an
+     * advertised Apple AAP UUID; the device name is only used as a model hint afterward.
      */
     static int inferAppleProductId(BluetoothDevice device) {
         if (!supportsAap(device)) return 0;
         try {
-            String name = device.getName();
-            if (name != null) {
-                String lower = name.toLowerCase(Locale.ROOT);
-                if (lower.contains("max")) return 0x200A;
-                if (lower.contains("pro")) return 0x2014;
-                if (lower.contains("beats")) return 0x2012;
-                if (lower.contains("airpods")) return 0x2013;
-            }
-        } catch (RuntimeException ignored) { }
+            return inferAppleProductId(device.getUuids(), device.getName());
+        } catch (RuntimeException ignored) {
+            return 0x2014;
+        }
+    }
+
+    static int inferAppleProductId(ParcelUuid[] uuids, String name) {
+        if (!hasAapUuid(uuids)) return 0;
+        if (name != null) {
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lower.contains("max")) return 0x200A;
+            if (lower.contains("pro")) return 0x2014;
+            if (lower.contains("beats")) return 0x2012;
+            if (lower.contains("airpods")) return 0x2013;
+        }
         return 0x2014;
     }
 

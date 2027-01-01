@@ -87,9 +87,12 @@ STUBS = {
     """,
     "android.media.AudioDeviceInfo": """
         public static final int TYPE_BLUETOOTH_A2DP = 8;
+        public static final int TYPE_BUILTIN_SPEAKER = 2;
         private final String address;
-        public AudioDeviceInfo(String address) { this.address = address; }
-        public int getType() { return TYPE_BLUETOOTH_A2DP; }
+        private final int type;
+        public AudioDeviceInfo(String address) { this(address, TYPE_BLUETOOTH_A2DP); }
+        public AudioDeviceInfo(String address, int type) { this.address = address; this.type = type; }
+        public int getType() { return type; }
         public String getAddress() { return address; }
     """,
     "android.media.AudioFormat": """
@@ -118,9 +121,13 @@ STUBS = {
         public static volatile boolean nextSetPreferredResult = true;
         public static volatile boolean nextPlayThrows;
         public static volatile AudioDeviceInfo routed;
+        public static volatile java.util.List<AudioDeviceInfo> routedList;
+        public static volatile java.util.Queue<java.util.List<AudioDeviceInfo>> routedQueue;
         public static volatile Runnable onGetRouted;
         public static volatile Runnable onWrite;
         public static volatile Runnable onPause;
+        public final java.util.concurrent.atomic.AtomicInteger writeCount =
+                new java.util.concurrent.atomic.AtomicInteger();
         public final java.util.concurrent.atomic.AtomicInteger pauseCount =
                 new java.util.concurrent.atomic.AtomicInteger();
         public final java.util.concurrent.atomic.AtomicInteger flushCount =
@@ -140,11 +147,18 @@ STUBS = {
                 hook.run();
             }
             if (releaseCount.get() > 0) releasedDuringCall.incrementAndGet();
+            java.util.Queue<java.util.List<AudioDeviceInfo>> q = routedQueue;
+            if (q != null) {
+                java.util.List<AudioDeviceInfo> next = q.poll();
+                if (next != null) return next;
+            }
+            if (routedList != null) return routedList;
             return routed == null
                     ? java.util.Collections.<AudioDeviceInfo>emptyList()
                     : java.util.Collections.singletonList(routed);
         }
         public int write(short[] audioData, int offsetInShorts, int sizeInShorts) {
+            writeCount.incrementAndGet();
             Runnable hook = onWrite;
             if (hook != null) {
                 onWrite = null;
@@ -195,12 +209,32 @@ STUBS = {
         private static final long serialVersionUID = 1L;
     """,
     "android.system.Os": """
-        public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException { return 0; }
-        public static int read(java.io.FileDescriptor fd, byte[] b, int off, int len) throws ErrnoException { return 0; }
+        public static volatile short nextPollRevents = 0;
+        public static volatile byte[] nextReadPacket = null;
+        public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException {
+            short r = nextPollRevents;
+            if (r != 0 && fds != null && fds.length > 0) {
+                fds[0].revents = r;
+                nextPollRevents = 0;
+                return 1;
+            }
+            return 0;
+        }
+        public static int read(java.io.FileDescriptor fd, byte[] b, int off, int len) throws ErrnoException {
+            byte[] pkt = nextReadPacket;
+            if (pkt != null) {
+                nextReadPacket = null;
+                int n = Math.min(len, pkt.length);
+                System.arraycopy(pkt, 0, b, off, n);
+                return n;
+            }
+            return 0;
+        }
         public static int write(java.io.FileDescriptor fd, byte[] b, int off, int len) throws ErrnoException { return len; }
     """,
     "android.system.OsConstants": """
         public static final int POLLIN = 1;
+        public static final int POLLHUP = 16;
     """,
     "android.system.StructPollfd": """
         public java.io.FileDescriptor fd;
@@ -208,8 +242,10 @@ STUBS = {
         public short revents;
     """,
     "dev.idroid.panel.BluetoothAapChannel": """
-        BluetoothAapChannel(android.bluetooth.BluetoothDevice d) {}
-        static int inferAppleProductId(android.bluetooth.BluetoothDevice d) { return 0; }
+        public static volatile int inferredPid = 0;
+        public static volatile int createdCount = 0;
+        BluetoothAapChannel(android.bluetooth.BluetoothDevice d) { createdCount++; }
+        static int inferAppleProductId(android.bluetooth.BluetoothDevice d) { return inferredPid; }
         void close() {}
     """,
     "dev.idroid.panel.BluetoothCarPlay": """
@@ -224,12 +260,16 @@ STUBS = {
         }
     """,
     "dev.idroid.panel.BluetoothLink": """
-        static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return null; }
+        public static android.bluetooth.BluetoothAdapter activeAdapter;
+        static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return activeAdapter; }
         static boolean permitted(android.content.Context c) { return false; }
         static void shutdown(java.io.FileDescriptor fd) {}
     """,
     "dev.idroid.panel.BluetoothSink": """
         static final int MTU = 1000;
+        public static volatile Object lastAap;
+        public static volatile int lastApplePid;
+        public static volatile AvrcpVolume lastAvrcp;
         interface Output {
             void send(byte[] pdu) throws java.io.IOException;
             void play(int rate, short[] samples, int count) throws java.io.IOException;
@@ -243,7 +283,11 @@ STUBS = {
         }
         BluetoothSink(Output o) {}
         BluetoothSink(Output o, Object car, boolean audio) {}
-        BluetoothSink(Output o, Object aap, int applePid, AvrcpVolume avrcp) {}
+        BluetoothSink(Output o, Object aap, int applePid, AvrcpVolume avrcp) {
+            lastAap = aap;
+            lastApplePid = applePid;
+            lastAvrcp = avrcp;
+        }
         void startCarPlayClient() {}
         void restartCarPlayClient() {}
         void startIncomingAudioClient() {}
@@ -254,7 +298,8 @@ STUBS = {
     "dev.idroid.panel.Device": """
         static final Device PHONE = new Device();
         static final Device MAC = new Device();
-        static Device current(android.content.Context c) { return PHONE; }
+        public static volatile Device active = PHONE;
+        static Device current(android.content.Context c) { return active; }
     """,
     "dev.idroid.panel.CarPlay": """
         static boolean enabled(android.content.Context c) { return false; }
@@ -287,9 +332,20 @@ public class BluetoothOutputReleaseTest {
         AudioTrack.created.clear();
         AudioTrack.nextSetPreferredResult = true;
         AudioTrack.nextPlayThrows = false;
+        AudioTrack.routedList = null;
+        AudioTrack.routedQueue = null;
         AudioTrack.onGetRouted = null;
         AudioTrack.onWrite = null;
         AudioTrack.onPause = null;
+        android.system.Os.nextPollRevents = 0;
+        android.system.Os.nextReadPacket = null;
+        BluetoothAapChannel.inferredPid = 0;
+        BluetoothAapChannel.createdCount = 0;
+        BluetoothSink.lastAap = null;
+        BluetoothSink.lastApplePid = -1;
+        BluetoothSink.lastAvrcp = null;
+        Device.active = Device.PHONE;
+        BluetoothLink.activeAdapter = null;
     }
 
     public static void main(String[] args) throws Exception {
@@ -427,6 +483,98 @@ public class BluetoothOutputReleaseTest {
         check(AudioTrack.created.get(1).pauseCount.get() == 1
                 && AudioTrack.created.get(1).flushCount.get() == 1,
                 "idle pause() paused and flushed");
+
+        // Case 6 (Major #3): Exclusive target routing enforcement — reject empty, mixed, and mismatched routes.
+        reset();
+        BluetoothOutput out6 = new BluetoothOutput(new Context(), bt, new LocalSocket(), null);
+        // 6a. Persistent empty route must fail after bounded wait without writing any PCM.
+        AudioTrack.routed = null;
+        AudioTrack.routedList = java.util.Collections.emptyList();
+        boolean emptyThrew = false;
+        try {
+            out6.play(48000, pcm, pcm.length);
+        } catch (IOException expected) {
+            emptyThrew = true;
+        }
+        check(emptyThrew, "persistent empty route rejected");
+        check(AudioTrack.created.get(0).writeCount.get() == 0, "no PCM written on empty route");
+        out6.pause();
+
+        // 6b. Mixed route (target headset + built-in speaker) must be rejected without writing PCM.
+        reset();
+        BluetoothOutput out6b = new BluetoothOutput(new Context(), bt, new LocalSocket(), null);
+        AudioDeviceInfo speaker = new AudioDeviceInfo("", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER);
+        AudioTrack.routedList = java.util.Arrays.asList(devInfo, speaker);
+        boolean mixedThrew = false;
+        try {
+            out6b.play(48000, pcm, pcm.length);
+        } catch (IOException expected) {
+            mixedThrew = true;
+        }
+        check(mixedThrew, "mixed headset+speaker route rejected");
+        check(AudioTrack.created.get(0).writeCount.get() == 0, "no PCM written on mixed route");
+        out6b.pause();
+
+        // 6c. Transient empty route at startup that becomes exclusive [devInfo] succeeds without unverified writes.
+        reset();
+        BluetoothOutput out6c = new BluetoothOutput(new Context(), bt, new LocalSocket(), null);
+        java.util.ArrayDeque<java.util.List<AudioDeviceInfo>> seq = new java.util.ArrayDeque<>();
+        seq.add(java.util.Collections.<AudioDeviceInfo>emptyList());
+        seq.add(java.util.Collections.singletonList(devInfo));
+        AudioTrack.routedQueue = seq;
+        AudioTrack.routed = devInfo;
+        out6c.play(48000, pcm, pcm.length);
+        check(AudioTrack.created.get(0).writeCount.get() == 1, "PCM written only after exclusive route confirmed");
+        out6c.pause();
+
+        // Case 7 (Major #1): SEQPACKET write('D') + immediate close (POLLIN | POLLHUP) still reads 'D'.
+        reset();
+        Device.active = Device.MAC;
+        BluetoothLink.activeAdapter = new android.bluetooth.BluetoothAdapter();
+        android.system.Os.nextPollRevents = (short) (android.system.OsConstants.POLLIN | android.system.OsConstants.POLLHUP);
+        android.system.Os.nextReadPacket = new byte[]{'D'};
+        boolean[] manualFlag = {false};
+        int[] endedCalls = {0};
+        BluetoothOutput out7 = new BluetoothOutput(new Context(), bt, new LocalSocket(), null, false,
+                (o, d, manual) -> { endedCalls[0]++; manualFlag[0] = manual; });
+        out7.run();
+        check(endedCalls[0] == 1 && manualFlag[0],
+                "POLLIN|POLLHUP drained 'D' and reported guestManualDisconnect=true");
+
+        // Pure POLLHUP without POLLIN ends with guestManualDisconnect=false.
+        reset();
+        Device.active = Device.MAC;
+        BluetoothLink.activeAdapter = new android.bluetooth.BluetoothAdapter();
+        android.system.Os.nextPollRevents = (short) android.system.OsConstants.POLLHUP;
+        manualFlag[0] = true;
+        endedCalls[0] = 0;
+        BluetoothOutput out7b = new BluetoothOutput(new Context(), bt, new LocalSocket(), null, false,
+                (o, d, manual) -> { endedCalls[0]++; manualFlag[0] = manual; });
+        out7b.run();
+        check(endedCalls[0] == 1 && !manualFlag[0],
+                "pure POLLHUP ended with guestManualDisconnect=false");
+
+        // Case 8 (Major #6): iPhone guest connecting AirPods must NOT enable Apple AAP/SDP bridge or macOS AVRCP.
+        reset();
+        Device.active = Device.PHONE;
+        BluetoothAapChannel.inferredPid = 0x2014;
+        BluetoothLink.activeAdapter = new android.bluetooth.BluetoothAdapter();
+        android.system.Os.nextPollRevents = (short) android.system.OsConstants.POLLHUP;
+        new BluetoothOutput(new Context(), bt, new LocalSocket(), null).run();
+        check(BluetoothAapChannel.createdCount == 0 && BluetoothSink.lastAap == null
+                && BluetoothSink.lastApplePid == 0 && BluetoothSink.lastAvrcp == null,
+                "iPhone guest keeps standard A2DP sink without Apple AAP/AVRCP bridge");
+
+        // macOS guest connecting the same AirPods enables AAP + AVRCP.
+        reset();
+        Device.active = Device.MAC;
+        BluetoothAapChannel.inferredPid = 0x2014;
+        BluetoothLink.activeAdapter = new android.bluetooth.BluetoothAdapter();
+        android.system.Os.nextPollRevents = (short) android.system.OsConstants.POLLHUP;
+        new BluetoothOutput(new Context(), bt, new LocalSocket(), null).run();
+        check(BluetoothAapChannel.createdCount == 1 && BluetoothSink.lastAap != null
+                && BluetoothSink.lastApplePid == 0x2014 && BluetoothSink.lastAvrcp != null,
+                "macOS guest enables Apple AAP + AVRCP bridge");
         System.out.println("BluetoothOutputReleaseTest: ok");
     }
 }

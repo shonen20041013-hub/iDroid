@@ -57,6 +57,43 @@ public final class VolumeSyncTest {
         check(VolumeSync.hasChanged(0f, -1f, max15), "unset sentVolume triggers initial sync");
         check(VolumeSync.toStep(-0.5f, max15) == 0, "negative volume clamps to 0");
         check(VolumeSync.toStep(1.5f, max15) == max15, "volume > 1 clamps to maxVolume");
+
+        // macOS speaker isolation decouples physical Android A2DP from guest ACL teardown.
+        VolumeSync.MacSpeakerSync macSync = new VolumeSync.MacSpeakerSync();
+        check(!macSync.isolated(), "macOS speaker starts unisolated");
+        check(!macSync.updateRoutes(true, true) && macSync.isolated(),
+                "active guest ACL + host A2DP isolates macOS speaker");
+        // Manual macOS Disconnect drops guest ACL while Android keeps physical A2DP:
+        // macOS iDroid Speakers must remain pinned and decoupled (no return to speaker sync).
+        check(!macSync.updateRoutes(false, true) && macSync.isolated(),
+                "manual macOS Disconnect with physical A2DP still connected keeps speaker isolated");
+        // Once Android's physical A2DP disconnects too, isolation ends cleanly.
+        check(macSync.updateRoutes(false, false) && !macSync.isolated(),
+                "physical A2DP disconnect ends isolation and returns to speaker sync");
+
+        // Reverse teardown order (physical A2DP removed just before guest ACL stops).
+        check(!macSync.updateRoutes(true, true) && macSync.isolated(),
+                "re-entering isolation on reconnect");
+        check(!macSync.updateRoutes(true, false) && macSync.isolated(),
+                "guest ACL still active keeps isolation until BluetoothOutput finishes stopping");
+        check(macSync.updateRoutes(false, false) && !macSync.isolated(),
+                "final guest ACL stop completes return to speaker sync");
+
+        // Immediate mute / manual volume adjustment right after route switch must never be swallowed.
+        macSync.onSeededAfterTransition(0.75f, 0.50f, max15);
+        check(!macSync.consumeStaleEcho(0f, max15),
+                "immediate mute right after route transition is preserved");
+        // Once a real user adjustment arrives, the stale expectation is cleared even if
+        // the user later raises volume back to 0.75f.
+        check(!macSync.consumeStaleEcho(0.75f, max15),
+                "later intentional adjustment to prior level is preserved");
+
+        // A single in-flight echo of the exact pre-transition speaker level is dropped once.
+        macSync.onSeededAfterTransition(0.75f, 0.50f, max15);
+        check(macSync.consumeStaleEcho(0.75f, max15),
+                "single in-flight pre-transition echo is suppressed");
+        check(!macSync.consumeStaleEcho(0.75f, max15),
+                "second update at same level is treated as intentional user change");
         System.out.println("VolumeSyncTest passed");
     }
 }
