@@ -43,9 +43,9 @@ final class VolumeSync {
          */
         static final long STALE_ECHO_WINDOW_MS = 500L;
 
-        private boolean guestBtActive;
+        private String activeGuestAddress;
         private String isolatedAddress;
-        private String hostA2dpAddress;
+        private final java.util.Set<String> hostA2dpAddresses = new java.util.HashSet<>();
         private float expectedStaleLevel = -1f;
         private long staleExpiresAtMs;
 
@@ -55,47 +55,48 @@ final class VolumeSync {
         }
 
         synchronized boolean isolated() {
-            return guestBtActive
-                    || (isolatedAddress != null && isolatedAddress.equals(hostA2dpAddress));
+            return activeGuestAddress != null
+                    || (isolatedAddress != null && hostA2dpAddresses.contains(isolatedAddress));
         }
 
         /**
-         * Updates guest ACL and physical Android A2DP route states, binding speaker isolation
-         * to the verified headset address. Speaker isolation activates only when a supported
-         * macOS Bluetooth audio session is active (or a persisted guest-only manual Disconnect
-         * matches Android's current A2DP headset), stays latched across a guest-only disconnect
-         * while that same physical headset remains connected, and clears immediately if A2DP
-         * disconnects or switches directly to a different (host-only) headset without an
-         * intervening empty-route callback.
+         * Updates guest ACL and physical Android A2DP route states from one atomic snapshot,
+         * binding speaker isolation strictly to a verified guest headset address (never inferred
+         * from Android's current host A2DP route). Isolation stays latched across a guest-only
+         * disconnect for as long as that verified headset remains among Android's connected A2DP
+         * outputs (including multi-A2DP configurations), and clears immediately once that
+         * headset disconnects or is replaced by a different host-only headset.
          * Returns true only when isolation transitions from true to false.
          */
-        synchronized boolean updateRoutes(boolean supported, boolean guestBt,
-                                          String guestAddress, String hostA2dpAddr) {
-            return updateRoutes(supported, guestBt, guestAddress, hostA2dpAddr, null);
+        synchronized boolean updateRoutes(boolean supported, String activeGuestAddr,
+                                          java.util.Collection<String> hostA2dpAddrs) {
+            return updateRoutes(supported, activeGuestAddr, hostA2dpAddrs, null);
         }
 
-        synchronized boolean updateRoutes(boolean supported, boolean guestBt,
-                                          String guestAddress, String hostA2dpAddr,
+        synchronized boolean updateRoutes(boolean supported, String activeGuestAddr,
+                                          java.util.Collection<String> hostA2dpAddrs,
                                           String latchedDisconnectAddr) {
             boolean wasIsolated = isolated();
+            hostA2dpAddresses.clear();
             if (!supported) {
-                guestBtActive = false;
-                hostA2dpAddress = null;
+                activeGuestAddress = null;
                 isolatedAddress = null;
             } else {
-                String normGuest = normalizeAddress(guestAddress);
-                String normHost = normalizeAddress(hostA2dpAddr);
+                if (hostA2dpAddrs != null) {
+                    for (String addr : hostA2dpAddrs) {
+                        String norm = normalizeAddress(addr);
+                        if (norm != null) hostA2dpAddresses.add(norm);
+                    }
+                }
+                String normGuest = normalizeAddress(activeGuestAddr);
                 String normLatched = normalizeAddress(latchedDisconnectAddr);
-                guestBtActive = guestBt;
-                hostA2dpAddress = normHost;
-                if (normHost == null) {
-                    isolatedAddress = null;
-                } else if (guestBt) {
-                    isolatedAddress = normGuest != null ? normGuest : normHost;
-                } else if (normLatched != null && normLatched.equals(normHost)) {
+                activeGuestAddress = normGuest;
+                if (normGuest != null) {
+                    isolatedAddress = normGuest;
+                } else if (normLatched != null && hostA2dpAddresses.contains(normLatched)) {
                     isolatedAddress = normLatched;
-                } else if (isolatedAddress != null && !isolatedAddress.equals(normHost)) {
-                    // Android switched directly to another headset without an empty-route callback.
+                } else if (isolatedAddress != null && !hostA2dpAddresses.contains(isolatedAddress)) {
+                    // The isolated headset disconnected or was replaced by another headset.
                     isolatedAddress = null;
                 }
             }

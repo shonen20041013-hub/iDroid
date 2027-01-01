@@ -401,6 +401,7 @@ STUBS = {
     """,
     "dev.idroid.panel.BluetoothOutput": """
         static android.bluetooth.BluetoothDevice activeDevice;
+        static java.util.Set<String> stubHostA2dpAddresses;
         static int stubKeySize = 16;
         static BluetoothOutput lastInstance;
         static android.bluetooth.BluetoothDevice lastDevice;
@@ -419,6 +420,12 @@ STUBS = {
         }
         static android.bluetooth.BluetoothDevice active(android.content.Context c, android.bluetooth.BluetoothAdapter a) {
             return activeDevice;
+        }
+        static java.util.Set<String> hostA2dpAddresses(android.content.Context c) {
+            if (stubHostA2dpAddresses != null) return stubHostA2dpAddresses;
+            if (activeDevice == null) return java.util.Collections.emptySet();
+            return java.util.Collections.singleton(
+                    activeDevice.getAddress().toUpperCase(java.util.Locale.ROOT));
         }
         static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return stubKeySize; }
         static String describeKeySizeFailure(android.content.Context c, android.bluetooth.BluetoothDevice d) { return ""; }
@@ -697,6 +704,29 @@ public final class PairingReplay {
                 "recreated Activity must retain manual Disconnect lock while physical A2DP remains");
         check(macPairing2.hasActiveManualDisconnect(),
                 "recreated Activity must keep speaker isolation latch while physical A2DP remains");
+        // Multi-A2DP while headset A stays physically connected: port() returns null (activeDevice == null),
+        // but hostA2dpAddresses still contains {A, B}, so the manual Disconnect latch and isolation remain active.
+        BluetoothOutput.activeDevice = null;
+        BluetoothOutput.stubHostA2dpAddresses = new java.util.HashSet<>(
+                java.util.Arrays.asList("01:02:03:04:05:06", "BB:BB:BB:BB:BB:02"));
+        check("01:02:03:04:05:06".equals(macPairing2.activeManualDisconnectAddress()),
+                "multi-A2DP A+B must retain manual Disconnect latch for A");
+        // Recreation during multi-A2DP A+B must also preserve the persisted latch (reconcileManualDisconnect).
+        Activity recreatedMultiA2dp = new Activity();
+        recreatedMultiA2dp.prefsStore = sharedPrefs;
+        BluetoothPairing macPairingMulti = new BluetoothPairing(recreatedMultiA2dp);
+        macPairingMulti.focus(true);
+        macPairingMulti.setLink(new BluetoothLink());
+        check("01:02:03:04:05:06".equals(macPairingMulti.activeManualDisconnectAddress())
+                && sharedPrefs.get("mac_manual_disconnected") != null,
+                "recreation during multi-A2DP A+B must preserve persisted manual Disconnect latch");
+        // Once A disconnects leaving B alone, activeManualDisconnectAddress clears immediately.
+        BluetoothOutput.stubHostA2dpAddresses = java.util.Collections.singleton("BB:BB:BB:BB:BB:02");
+        check(macPairingMulti.activeManualDisconnectAddress() == null,
+                "disconnecting A to leave only B must clear active manual Disconnect address");
+        macPairingMulti.stopAll();
+        BluetoothOutput.stubHostA2dpAddresses = null;
+        BluetoothOutput.activeDevice = new android.bluetooth.BluetoothDevice();
         // Incoming audio reconnect and non-fresh select must stay blocked while latched.
         LocalSocket blockedIncoming = new LocalSocket();
         macPairing2.incomingAudio(blockedIncoming, new byte[]{'A', 1, 2, 3, 4, 5, 6});

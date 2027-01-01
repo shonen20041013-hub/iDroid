@@ -64,6 +64,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     private BluetoothCarPlay.Session car;
     private int boot, pending;
     private BluetoothLink macLink;
+    private final Object macPrefsLock = new Object();
     private String lastMacAudioAddress;
     private boolean macPrefsLoaded;
     private String manualDisconnectedAddress;
@@ -92,41 +93,45 @@ final class BluetoothPairing extends BroadcastReceiver {
     // MainActivity constructs BluetoothPower/BluetoothPairing as a field initializer before
     // Activity.attachBaseContext(). Defer SharedPreferences reads until the Activity is attached.
     private void loadMacPrefsIfNeeded() {
-        if (macPrefsLoaded) return;
-        try {
-            android.content.SharedPreferences prefs =
-                    activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE);
-            if (prefs != null) {
-                lastMacAudioAddress = prefs.getString(KEY_MAC_LAST_AUDIO, null);
-                String latched = prefs.getString(KEY_MAC_MANUAL_DISCONNECTED, null);
-                long savedAt = prefs.getLong(KEY_MAC_MANUAL_DISCONNECT_AT, 0L);
-                int savedBoot = prefs.getInt(KEY_MAC_MANUAL_DISCONNECT_BOOT, -1);
-                int currentBoot = bootCountSupplier.getAsInt();
-                long now = SystemClock.elapsedRealtime();
-                // Discard the persisted latch across device reboots, including when the new
-                // boot's uptime already exceeds the previous boot's disconnect timestamp.
-                boolean staleReboot = latched != null && (savedAt > now
-                        || (currentBoot >= 0 && savedBoot != currentBoot));
-                if (staleReboot) {
-                    manualDisconnectedAddress = null;
-                    manualDisconnectAtMs = 0L;
-                    prefs.edit()
-                            .remove(KEY_MAC_MANUAL_DISCONNECTED)
-                            .remove(KEY_MAC_MANUAL_DISCONNECT_AT)
-                            .remove(KEY_MAC_MANUAL_DISCONNECT_BOOT)
-                            .apply();
-                } else {
-                    manualDisconnectedAddress = latched;
-                    manualDisconnectAtMs = savedAt > 0L ? savedAt : 0L;
+        synchronized (macPrefsLock) {
+            if (macPrefsLoaded) return;
+            try {
+                android.content.SharedPreferences prefs =
+                        activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE);
+                if (prefs != null) {
+                    lastMacAudioAddress = prefs.getString(KEY_MAC_LAST_AUDIO, null);
+                    String latched = prefs.getString(KEY_MAC_MANUAL_DISCONNECTED, null);
+                    long savedAt = prefs.getLong(KEY_MAC_MANUAL_DISCONNECT_AT, 0L);
+                    int savedBoot = prefs.getInt(KEY_MAC_MANUAL_DISCONNECT_BOOT, -1);
+                    int currentBoot = bootCountSupplier.getAsInt();
+                    long now = SystemClock.elapsedRealtime();
+                    // Discard the persisted latch across device reboots, including when the new
+                    // boot's uptime already exceeds the previous boot's disconnect timestamp.
+                    boolean staleReboot = latched != null && (savedAt > now
+                            || (currentBoot >= 0 && savedBoot != currentBoot));
+                    if (staleReboot) {
+                        manualDisconnectedAddress = null;
+                        manualDisconnectAtMs = 0L;
+                        prefs.edit()
+                                .remove(KEY_MAC_MANUAL_DISCONNECTED)
+                                .remove(KEY_MAC_MANUAL_DISCONNECT_AT)
+                                .remove(KEY_MAC_MANUAL_DISCONNECT_BOOT)
+                                .apply();
+                    } else {
+                        manualDisconnectedAddress = latched;
+                        manualDisconnectAtMs = savedAt > 0L ? savedAt : 0L;
+                    }
+                    macPrefsLoaded = true;
                 }
-                macPrefsLoaded = true;
-            }
-        } catch (RuntimeException ignored) { }
+            } catch (RuntimeException ignored) { }
+        }
     }
 
     private void saveLastMacAudioAddress(String address) {
-        lastMacAudioAddress = address;
-        macPrefsLoaded = true;
+        synchronized (macPrefsLock) {
+            lastMacAudioAddress = address;
+            macPrefsLoaded = true;
+        }
         try {
             activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE)
                     .edit().putString(KEY_MAC_LAST_AUDIO, address).apply();
@@ -134,9 +139,11 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     private void setManualDisconnectedAddress(String address, long atMs) {
-        manualDisconnectedAddress = address;
-        manualDisconnectAtMs = address != null ? atMs : 0L;
-        macPrefsLoaded = true;
+        synchronized (macPrefsLock) {
+            manualDisconnectedAddress = address;
+            manualDisconnectAtMs = address != null ? atMs : 0L;
+            macPrefsLoaded = true;
+        }
         try {
             android.content.SharedPreferences.Editor ed =
                     activity.getSharedPreferences(PREF_BLUETOOTH, Context.MODE_PRIVATE).edit();
@@ -156,8 +163,11 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     private boolean isManualDisconnected(String address) {
-        return address != null && manualDisconnectedAddress != null
-                && address.equalsIgnoreCase(manualDisconnectedAddress);
+        String latched;
+        synchronized (macPrefsLock) {
+            latched = manualDisconnectedAddress;
+        }
+        return address != null && latched != null && address.equalsIgnoreCase(latched);
     }
 
     private boolean isManualDisconnected(BluetoothDevice dev) {
@@ -166,28 +176,47 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     /** Upper-case address of an explicitly disconnected macOS headset still active on A2DP, or null. */
     String activeManualDisconnectAddress() {
-        if (Build.VERSION.SDK_INT < 37 || Device.current(activity) != Device.MAC) return null;
-        loadMacPrefsIfNeeded();
-        if (manualDisconnectedAddress == null) return null;
-        BluetoothAdapter adapter = BluetoothLink.adapter(activity);
-        if (adapter == null) return null;
-        BluetoothDevice active = BluetoothOutput.active(activity, adapter);
-        return active != null && active.getAddress().equalsIgnoreCase(manualDisconnectedAddress)
-                ? active.getAddress().toUpperCase(java.util.Locale.ROOT) : null;
+        return activeManualDisconnectAddress(BluetoothOutput.hostA2dpAddresses(activity));
     }
 
-    /** True while an explicit macOS Disconnect is still latched for Android's active A2DP headset. */
+    /**
+     * Upper-case address of an explicitly disconnected macOS headset still present among
+     * Android's connected A2DP output ports (including multi-A2DP configurations), or null.
+     */
+    String activeManualDisconnectAddress(java.util.Set<String> connectedA2dpAddresses) {
+        if (Build.VERSION.SDK_INT < 37 || Device.current(activity) != Device.MAC) return null;
+        if (connectedA2dpAddresses == null || connectedA2dpAddresses.isEmpty()) return null;
+        String latched;
+        synchronized (macPrefsLock) {
+            loadMacPrefsIfNeeded();
+            latched = manualDisconnectedAddress;
+        }
+        if (latched == null) return null;
+        String upper = latched.toUpperCase(java.util.Locale.ROOT);
+        for (String addr : connectedA2dpAddresses) {
+            if (addr != null && upper.equalsIgnoreCase(addr)) return upper;
+        }
+        return null;
+    }
+
+    /** True while an explicit macOS Disconnect is still latched for an active Android A2DP headset. */
     boolean hasActiveManualDisconnect() {
         return activeManualDisconnectAddress() != null;
     }
 
     private void reconcileManualDisconnect(BluetoothAdapter adapter, BluetoothDevice active) {
-        if (manualDisconnectedAddress == null) return;
-        if (active != null && active.getAddress().equalsIgnoreCase(manualDisconnectedAddress)) return;
+        String latchedAddr;
+        synchronized (macPrefsLock) {
+            latchedAddr = manualDisconnectedAddress;
+        }
+        if (latchedAddr == null) return;
+        if (active != null && active.getAddress().equalsIgnoreCase(latchedAddr)) return;
+        if (BluetoothOutput.hostA2dpAddresses(activity).contains(
+                latchedAddr.toUpperCase(java.util.Locale.ROOT))) return;
         boolean stillConnected = false;
         if (Build.VERSION.SDK_INT >= 37) {
             try {
-                BluetoothDevice latched = adapter.getRemoteDevice(manualDisconnectedAddress);
+                BluetoothDevice latched = adapter.getRemoteDevice(latchedAddr);
                 stillConnected = latched != null && latched.isConnected(BluetoothDevice.TRANSPORT_BREDR);
             } catch (RuntimeException ignored) { }
         }

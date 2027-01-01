@@ -29,8 +29,13 @@ import android.util.Log;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
 
 /** One foreground guest link, either verified A2DP or a selected secure iAP2 socket. */
 final class BluetoothOutput implements BluetoothSink.Output, Runnable {
@@ -64,7 +69,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     private static final String EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE";
 
     interface ActiveListener {
-        void onBluetoothAudioActiveChanged(boolean active);
+        void onBluetoothAudioActiveChanged();
     }
 
     interface LifecycleListener {
@@ -72,20 +77,26 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     }
 
     private static final Object activeLock = new Object();
-    private static int activeMacAudioCount;
-    private static String activeMacAudioAddress;
+    private static final LinkedHashMap<BluetoothOutput, String> activeMacOutputs =
+            new LinkedHashMap<>();
     private static ActiveListener activeListener;
 
-    static boolean isMacAudioActive() {
-        synchronized (activeLock) {
-            return activeMacAudioCount > 0;
+    private static String latestActiveMacAddressLocked() {
+        String latest = null;
+        for (String addr : activeMacOutputs.values()) {
+            if (addr != null) latest = addr;
         }
+        return latest;
+    }
+
+    static boolean isMacAudioActive() {
+        return activeMacAudioAddress() != null;
     }
 
     /** Verified upper-case MAC address of the active macOS Bluetooth audio headset, or null. */
     static String activeMacAudioAddress() {
         synchronized (activeLock) {
-            return activeMacAudioCount > 0 ? activeMacAudioAddress : null;
+            return latestActiveMacAddressLocked();
         }
     }
 
@@ -95,23 +106,23 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         }
     }
 
-    private static void setMacAudioState(boolean active, String address) {
+    private static void setMacAudioState(BluetoothOutput owner, boolean active, String address) {
         ActiveListener listener = null;
-        boolean changed = false;
         synchronized (activeLock) {
-            int before = activeMacAudioCount;
+            String before = latestActiveMacAddressLocked();
             if (active) {
-                activeMacAudioCount++;
-                activeMacAudioAddress = address != null ? address.toUpperCase(Locale.ROOT) : null;
-            } else if (activeMacAudioCount > 0) {
-                activeMacAudioCount--;
-                if (activeMacAudioCount == 0) activeMacAudioAddress = null;
+                String norm = address != null && !address.isEmpty()
+                        ? address.toUpperCase(Locale.ROOT) : null;
+                activeMacOutputs.remove(owner);
+                if (norm != null) activeMacOutputs.put(owner, norm);
+            } else {
+                activeMacOutputs.remove(owner);
             }
-            changed = (before > 0) != (activeMacAudioCount > 0);
-            if (changed) listener = activeListener;
+            String after = latestActiveMacAddressLocked();
+            if (!Objects.equals(before, after)) listener = activeListener;
         }
-        if (changed && listener != null) {
-            listener.onBluetoothAudioActiveChanged(active);
+        if (listener != null) {
+            listener.onBluetoothAudioActiveChanged();
         }
     }
 
@@ -179,14 +190,22 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         return result;
     }
 
-    /** Upper-case MAC address of Android's single connected A2DP output port, or null. */
-    static String hostA2dpAddress(Context context) {
-        AudioDeviceInfo info = context == null ? null : port(context);
-        if (info == null) return null;
-        String address = info.getAddress();
-        if (address == null) return null;
-        String upper = address.toUpperCase(Locale.ROOT);
-        return BluetoothAdapter.checkBluetoothAddress(upper) ? upper : null;
+    /** Upper-case MAC addresses of all connected Android A2DP output ports (supports multi-A2DP). */
+    static Set<String> hostA2dpAddresses(Context context) {
+        if (context == null) return Collections.emptySet();
+        AudioManager manager = context.getSystemService(AudioManager.class);
+        if (manager == null) return Collections.emptySet();
+        Set<String> addresses = null;
+        for (AudioDeviceInfo info : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (info.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) continue;
+            String address = info.getAddress();
+            if (address == null) continue;
+            String upper = address.toUpperCase(Locale.ROOT);
+            if (!BluetoothAdapter.checkBluetoothAddress(upper)) continue;
+            if (addresses == null) addresses = new HashSet<>();
+            addresses.add(upper);
+        }
+        return addresses == null ? Collections.emptySet() : Collections.unmodifiableSet(addresses);
     }
 
     static BluetoothDevice active(Context context, BluetoothAdapter adapter) {
@@ -382,7 +401,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
             }
         }
         if (mac && car == null) {
-            setMacAudioState(true, device != null ? device.getAddress() : null);
+            setMacAudioState(this, true, device != null ? device.getAddress() : null);
             macAudioMarked = true;
             if (audioManager != null) {
                 int initStep = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
@@ -491,7 +510,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
                 try { context.unregisterReceiver(volumeReceiver); }
                 catch (IllegalArgumentException ignored) { }
             }
-            if (macAudioMarked) setMacAudioState(false, null);
+            if (macAudioMarked) setMacAudioState(this, false, null);
             sink.close();
             stop();
             if (lifecycle != null) lifecycle.onEnded(this, device, guestManualDisconnect);

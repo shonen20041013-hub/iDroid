@@ -20,8 +20,12 @@ STUBS = {
         public static final String ACTION_STATE_CHANGED = "bt_state";
         public static final String EXTRA_STATE = "extra_state";
         public static final int STATE_OFF = 10, STATE_ON = 12;
-        public static boolean checkBluetoothAddress(String address) { return true; }
-        public android.bluetooth.BluetoothDevice getRemoteDevice(String addr) { return null; }
+        public static boolean checkBluetoothAddress(String address) {
+            return address != null && address.matches("[0-9A-F]{2}(:[0-9A-F]{2}){5}");
+        }
+        public android.bluetooth.BluetoothDevice getRemoteDevice(String addr) {
+            return new android.bluetooth.BluetoothDevice(addr);
+        }
         public int getProfileConnectionState(int profile) { return 2; }
     """,
     "android.bluetooth.BluetoothDevice": """
@@ -575,6 +579,58 @@ public class BluetoothOutputReleaseTest {
         check(BluetoothAapChannel.createdCount == 1 && BluetoothSink.lastAap != null
                 && BluetoothSink.lastApplePid == 0x2014 && BluetoothSink.lastAvrcp != null,
                 "macOS guest enables Apple AAP + AVRCP bridge");
+
+        // Case 9 (Minor multi-A2DP): hostA2dpAddresses() returns all connected valid A2DP ports
+        // so isolation latch survives A -> A+B, while exclusive active()/keySize() still rejects multi-A2DP.
+        reset();
+        String addrB = "11:22:33:44:55:66";
+        AudioDeviceInfo devB = new AudioDeviceInfo(addrB);
+        AudioDeviceInfo invalidA2dp = new AudioDeviceInfo("redacted", AudioDeviceInfo.TYPE_BLUETOOTH_A2DP);
+        BluetoothLink.activeAdapter = new android.bluetooth.BluetoothAdapter();
+        am.outputs = new AudioDeviceInfo[] {devInfo, speaker};
+        java.util.Set<String> singleAddrs = BluetoothOutput.hostA2dpAddresses(new Context());
+        check(singleAddrs.size() == 1 && singleAddrs.contains(addr),
+                "single A2DP port returns {A} and ignores speaker");
+        check(BluetoothOutput.active(new Context(), BluetoothLink.activeAdapter) != null,
+                "single A2DP port passes exclusive active()");
+
+        am.outputs = new AudioDeviceInfo[] {devInfo, speaker, invalidA2dp};
+        java.util.Set<String> filteredAddrs = BluetoothOutput.hostA2dpAddresses(new Context());
+        check(filteredAddrs.size() == 1 && filteredAddrs.contains(addr),
+                "hostA2dpAddresses ignores redacted A2DP addresses");
+
+        am.outputs = new AudioDeviceInfo[] {devInfo, devB, speaker};
+        java.util.Set<String> multiAddrs = BluetoothOutput.hostA2dpAddresses(new Context());
+        check(multiAddrs.size() == 2 && multiAddrs.contains(addr) && multiAddrs.contains(addrB),
+                "multi-A2DP returns both {A, B}");
+        check(BluetoothOutput.active(new Context(), BluetoothLink.activeAdapter) == null
+                && BluetoothOutput.keySize(new Context(), bt) == 0,
+                "exclusive port()/active()/keySize() still rejects multi-A2DP");
+
+        am.outputs = new AudioDeviceInfo[] {devB, speaker};
+        java.util.Set<String> onlyB = BluetoothOutput.hostA2dpAddresses(new Context());
+        check(onlyB.size() == 1 && onlyB.contains(addrB) && !onlyB.contains(addr),
+                "removing A leaves only {B}");
+        am.outputs = new AudioDeviceInfo[] {devInfo};
+
+        // Case 10 (Major atomic active snapshot): activeMacAudioAddress() tracks active outputs
+        // atomically across start/overlap/teardown and fires ActiveListener without stale boolean.
+        reset();
+        Device.active = Device.MAC;
+        BluetoothLink.activeAdapter = new android.bluetooth.BluetoothAdapter();
+        java.util.List<String> observedSnapshots = new java.util.ArrayList<>();
+        BluetoothOutput.setActiveListener(() -> observedSnapshots.add(BluetoothOutput.activeMacAudioAddress()));
+        check(BluetoothOutput.activeMacAudioAddress() == null && !BluetoothOutput.isMacAudioActive(),
+                "no active macOS audio before run()");
+        android.system.Os.nextPollRevents = (short) android.system.OsConstants.POLLHUP;
+        new BluetoothOutput(new Context(), bt, new LocalSocket(), null).run();
+        BluetoothOutput.setActiveListener(null);
+        check(observedSnapshots.size() == 2
+                && addr.equals(observedSnapshots.get(0))
+                && observedSnapshots.get(1) == null,
+                "ActiveListener observed atomic [A, null] snapshots");
+        check(BluetoothOutput.activeMacAudioAddress() == null && !BluetoothOutput.isMacAudioActive(),
+                "activeMacAudioAddress cleared after teardown");
         System.out.println("BluetoothOutputReleaseTest: ok");
     }
 }
