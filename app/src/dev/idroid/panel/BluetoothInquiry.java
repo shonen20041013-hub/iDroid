@@ -55,6 +55,14 @@ final class BluetoothInquiry extends BroadcastReceiver {
         this.observeAccessory = observeAccessory;
     }
 
+    private static volatile long quietUntilMs;
+
+    /** Suppress Classic radio inquiry briefly during host headset connect/disconnect transitions. */
+    static void noteHostActivity(long durationMs) {
+        long until = SystemClock.elapsedRealtime() + Math.max(0L, durationMs);
+        if (until > quietUntilMs) quietUntilMs = until;
+    }
+
     // Discovery occupies the shared radio. Leave an existing discovery and
     // active links alone. Never return the adapter's list of bonds.
     static boolean idle(Context context, BluetoothAdapter adapter) {
@@ -62,13 +70,26 @@ final class BluetoothInquiry extends BroadcastReceiver {
                 || adapter.getProfileConnectionState(BluetoothProfile.A2DP) != BluetoothProfile.STATE_DISCONNECTED
                 || adapter.getProfileConnectionState(BluetoothProfile.HEADSET) != BluetoothProfile.STATE_DISCONNECTED)
             return false;
-        BluetoothManager manager = context.getSystemService(BluetoothManager.class);
-        if (manager == null || !manager.getConnectedDevices(BluetoothProfile.GATT).isEmpty()
-                || !manager.getConnectedDevices(BluetoothProfile.GATT_SERVER).isEmpty()) return false;
-        if (Build.VERSION.SDK_INT >= 37) {
+        boolean mac = Device.current(context) == Device.MAC;
+        if (mac && SystemClock.elapsedRealtime() < quietUntilMs) return false;
+        if (!mac) {
+            BluetoothManager manager = context.getSystemService(BluetoothManager.class);
+            if (manager == null || !manager.getConnectedDevices(BluetoothProfile.GATT).isEmpty()
+                    || !manager.getConnectedDevices(BluetoothProfile.GATT_SERVER).isEmpty()) return false;
+            if (Build.VERSION.SDK_INT >= 37) {
+                for (BluetoothDevice device : adapter.getBondedDevices()) {
+                    if (device.isConnected(BluetoothDevice.TRANSPORT_BREDR)
+                            || device.isConnected(BluetoothDevice.TRANSPORT_LE)) return false;
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= 37) {
+            // Do not jam an incoming/active BR/EDR audio headset ACL (e.g. AirPods coming
+            // out of the case) with Classic Inquiry, while still ignoring BLE/HID peripherals.
             for (BluetoothDevice device : adapter.getBondedDevices()) {
-                if (device.isConnected(BluetoothDevice.TRANSPORT_BREDR)
-                        || device.isConnected(BluetoothDevice.TRANSPORT_LE)) return false;
+                if (!device.isConnected(BluetoothDevice.TRANSPORT_BREDR)) continue;
+                BluetoothClass cls = device.getBluetoothClass();
+                if (cls == null || cls.getMajorDeviceClass() != BluetoothClass.Device.Major.PERIPHERAL)
+                    return false;
             }
         }
         return !adapter.isDiscovering();
@@ -91,7 +112,11 @@ final class BluetoothInquiry extends BroadcastReceiver {
             if (cls != null && cls.getMajorDeviceClass() == BluetoothClass.Device.Major.AUDIO_VIDEO) {
                 byte[] record = BluetoothDiscovery.accessory(MacAddress.fromString(device.getAddress()).toByteArray(),
                         deviceClass(cls), 0, device.getName());
-                if (record != null && write(fds, record)) audio.route(record, SystemClock.elapsedRealtime());
+                if (record != null && write(fds, record)) {
+                    audio.route(record, SystemClock.elapsedRealtime());
+                    Log.i("iDroidBluetooth", "Classic discovery: routed active A2DP cod=0x"
+                            + Integer.toHexString(deviceClass(cls)));
+                }
             }
             if (observeAccessory) receiver.awaitAccessory(fds, adapter, pairing, requested);
             return;

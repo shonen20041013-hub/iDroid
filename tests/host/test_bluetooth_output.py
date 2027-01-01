@@ -10,35 +10,69 @@ import unittest
 PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/idroid/panel"
 
 STUBS = {
+    "android.bluetooth.BluetoothA2dp": """
+        public static final String ACTION_CONNECTION_STATE_CHANGED = "a2dp_state";
+    """,
+    "android.bluetooth.BluetoothHeadset": """
+        public static final String ACTION_CONNECTION_STATE_CHANGED = "hfp_state";
+    """,
     "android.bluetooth.BluetoothAdapter": """
+        public static final String ACTION_STATE_CHANGED = "bt_state";
+        public static final String EXTRA_STATE = "extra_state";
+        public static final int STATE_OFF = 10, STATE_ON = 12;
         public static boolean checkBluetoothAddress(String address) { return true; }
         public android.bluetooth.BluetoothDevice getRemoteDevice(String addr) { return null; }
         public int getProfileConnectionState(int profile) { return 2; }
     """,
     "android.bluetooth.BluetoothDevice": """
-        public static final int TRANSPORT_BREDR = 1;
+        public static final int TRANSPORT_AUTO = 0, TRANSPORT_BREDR = 1;
+        public static final String ACTION_ACL_DISCONNECTED = "acl_disc";
+        public static final String EXTRA_DEVICE = "extra_dev";
+        public static final String EXTRA_TRANSPORT = "extra_tr";
         private final String address;
         public BluetoothDevice(String address) { this.address = address; }
         public String getAddress() { return address; }
+        public boolean isConnected(int transport) { return true; }
         public Object getBondStatus(int transport) { return Boolean.TRUE; }
         public android.bluetooth.EncryptionStatus getEncryptionStatus(int transport) {
             return new android.bluetooth.EncryptionStatus();
         }
     """,
     "android.bluetooth.BluetoothProfile": """
+        public static final int HEADSET = 1;
         public static final int A2DP = 2;
+        public static final int STATE_DISCONNECTED = 0;
         public static final int STATE_CONNECTED = 2;
+        public static final int STATE_DISCONNECTING = 3;
+        public static final String EXTRA_STATE = "profile_state";
     """,
     "android.bluetooth.EncryptionStatus": """
         public int getKeySize() { return 16; }
     """,
+    "android.content.BroadcastReceiver": """
+        public void onReceive(Context c, Intent i) {}
+    """,
+    "android.content.Intent": """
+        public String getAction() { return ""; }
+        public int getIntExtra(String k, int d) { return d; }
+        public <T> T getParcelableExtra(String k) { return null; }
+    """,
+    "android.content.IntentFilter": """
+        public IntentFilter() {}
+        public IntentFilter(String action) {}
+        public void addAction(String action) {}
+    """,
     "android.content.Context": """
+        public static final int RECEIVER_EXPORTED = 2;
         public static android.media.AudioManager audioManager;
         public Context getApplicationContext() { return this; }
         @SuppressWarnings("unchecked")
         public <T> T getSystemService(Class<T> c) {
             return c == android.media.AudioManager.class ? (T) audioManager : null;
         }
+        public Intent registerReceiver(BroadcastReceiver r, IntentFilter f) { return null; }
+        public Intent registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { return null; }
+        public void unregisterReceiver(BroadcastReceiver r) {}
     """,
     "android.media.AudioAttributes": """
         public static class Builder {
@@ -70,8 +104,12 @@ STUBS = {
     """,
     "android.media.AudioManager": """
         public static final int GET_DEVICES_OUTPUTS = 2;
+        public static final int STREAM_MUSIC = 3;
         public AudioDeviceInfo[] outputs = new AudioDeviceInfo[0];
         public AudioDeviceInfo[] getDevices(int flags) { return outputs; }
+        public int getStreamMaxVolume(int stream) { return 15; }
+        public int getStreamVolume(int stream) { return 8; }
+        public void setStreamVolume(int stream, int index, int flags) {}
     """,
     "android.media.AudioTrack": """
         public static final int MODE_STREAM = 1;
@@ -141,8 +179,16 @@ STUBS = {
         public java.io.FileDescriptor getFileDescriptor() { return new java.io.FileDescriptor(); }
         public void close() throws java.io.IOException {}
     """,
+    "android.os.Build": """
+        public static final class VERSION { public static int SDK_INT = 37; }
+    """,
     "android.os.SystemClock": """
         public static long elapsedRealtime() { return 0; }
+        public static long uptimeMillis() { return 0; }
+    """,
+    "android.util.Log": """
+        public static int i(String tag, String msg) { return 0; }
+        public static int w(String tag, String msg) { return 0; }
     """,
     "android.system.ErrnoException": """
         extends Exception
@@ -161,6 +207,11 @@ STUBS = {
         public short events;
         public short revents;
     """,
+    "dev.idroid.panel.BluetoothAapChannel": """
+        BluetoothAapChannel(android.bluetooth.BluetoothDevice d) {}
+        static int inferAppleProductId(android.bluetooth.BluetoothDevice d) { return 0; }
+        void close() {}
+    """,
     "dev.idroid.panel.BluetoothCarPlay": """
         static final class Session {
             boolean joining() { return false; }
@@ -175,6 +226,7 @@ STUBS = {
     "dev.idroid.panel.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return null; }
         static boolean permitted(android.content.Context c) { return false; }
+        static void shutdown(java.io.FileDescriptor fd) {}
     """,
     "dev.idroid.panel.BluetoothSink": """
         static final int MTU = 1000;
@@ -182,13 +234,27 @@ STUBS = {
             void send(byte[] pdu) throws java.io.IOException;
             void play(int rate, short[] samples, int count) throws java.io.IOException;
             void pause();
+            default void log(String msg) {}
+            default void onAapLinkLost() {}
+        }
+        interface AvrcpVolume {
+            int getVolume();
+            int setVolume(int volume);
         }
         BluetoothSink(Output o) {}
         BluetoothSink(Output o, Object car, boolean audio) {}
+        BluetoothSink(Output o, Object aap, int applePid, AvrcpVolume avrcp) {}
         void startCarPlayClient() {}
         void restartCarPlayClient() {}
+        void startIncomingAudioClient() {}
+        void notifyVolumeChanged(int volume) {}
         void receive(byte[] pdu) {}
         void close() {}
+    """,
+    "dev.idroid.panel.Device": """
+        static final Device PHONE = new Device();
+        static final Device MAC = new Device();
+        static Device current(android.content.Context c) { return PHONE; }
     """,
     "dev.idroid.panel.CarPlay": """
         static boolean enabled(android.content.Context c) { return false; }

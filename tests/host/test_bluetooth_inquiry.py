@@ -79,7 +79,7 @@ STUBS = {
         public int getType() { return DEVICE_TYPE_CLASSIC; }
     """,
     "android.bluetooth.BluetoothClass": """
-        public static class Device { public static class Major { public static final int AUDIO_VIDEO=1024; } }
+        public static class Device { public static class Major { public static final int AUDIO_VIDEO=1024, PERIPHERAL=1280; } }
         private final int cod;
         public BluetoothClass() { this(0x240418); }
         public BluetoothClass(int value) { cod = value; }
@@ -123,6 +123,11 @@ STUBS = {
             if (!shortWrite) packets.add(java.util.Arrays.copyOfRange(b, offset, offset + size));
             return shortWrite ? size-1 : size;
         }
+    """,
+    "dev.idroid.panel.Device": """
+        public static final Device PHONE = new Device();
+        public static final Device MAC = new Device();
+        public static Device current(android.content.Context c) { return PHONE; }
     """,
     "dev.idroid.panel.Kernel": "static boolean carPlayBluetooth() { return true; }",
     "dev.idroid.panel.BluetoothLink": """

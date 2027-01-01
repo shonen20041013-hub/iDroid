@@ -22,13 +22,35 @@ STUBS = {
         public static final int PERMISSION_GRANTED = 0;
         public static final int PERMISSION_DENIED = -1;
     """,
+    "android.content.SharedPreferences": """
+        interface Editor {
+            Editor putString(String k, String v);
+            void apply();
+        }
+        String getString(String k, String def);
+        Editor edit();
+    """,
     "android.content.Context": """
+        public static final int MODE_PRIVATE = 0;
         public static final int RECEIVER_EXPORTED = 2;
         public int advertisePermission = android.content.pm.PackageManager.PERMISSION_GRANTED;
         public int checkSelfPermission(String p) {
             if (android.Manifest.permission.BLUETOOTH_ADVERTISE.equals(p)) return advertisePermission;
             return android.content.pm.PackageManager.PERMISSION_GRANTED;
         }
+        public SharedPreferences getSharedPreferences(String name, int mode) {
+            return new SharedPreferences() {
+                public String getString(String k, String def) { return def; }
+                public Editor edit() {
+                    return new Editor() {
+                        public Editor putString(String k, String v) { return this; }
+                        public void apply() {}
+                    };
+                }
+            };
+        }
+        public android.content.Intent registerReceiver(BroadcastReceiver r, IntentFilter f) { return null; }
+        public android.content.Intent registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { return null; }
         public android.content.Intent registerReceiver(BroadcastReceiver r, IntentFilter f,
                 String perm, android.os.Handler h, int flags) { return null; }
         public void unregisterReceiver(BroadcastReceiver r) {}
@@ -46,6 +68,7 @@ STUBS = {
         public boolean getBooleanExtra(String k, boolean d) { return d; }
     """,
     "android.content.IntentFilter": """
+        public IntentFilter() {}
         public IntentFilter(String action) {}
         public void addAction(String action) {}
     """,
@@ -134,7 +157,11 @@ STUBS = {
         public static MacAddress fromString(String s) {
             return new MacAddress(new byte[]{1, 2, 3, 4, 5, 6});
         }
+        public static MacAddress fromBytes(byte[] b) {
+            return new MacAddress(b.clone());
+        }
         public byte[] toByteArray() { return bytes.clone(); }
+        public String toString() { return "01:02:03:04:05:06"; }
     """,
     "android.system.ErrnoException": "",
     "android.system.OsConstants": """
@@ -150,6 +177,14 @@ STUBS = {
                 throws ErrnoException, java.io.IOException { return 0; }
         public static int write(java.io.FileDescriptor fd, byte[] b, int o, int l)
                 throws ErrnoException, java.io.IOException { return l; }
+    """,
+    "android.bluetooth.BluetoothA2dp": """
+        public static final String ACTION_CONNECTION_STATE_CHANGED = "a2dp_conn";
+    """,
+    "android.bluetooth.BluetoothProfile": """
+        public static final int HEADSET = 1, A2DP = 2;
+        public static final int STATE_DISCONNECTED = 0, STATE_CONNECTING = 1, STATE_CONNECTED = 2;
+        public static final String EXTRA_STATE = "profile_state";
     """,
     "android.bluetooth.BluetoothClass": """
         public int getDeviceClass() { return 0x240404; }
@@ -185,6 +220,7 @@ STUBS = {
         public String getName() { return name; }
         public String getAddress() { return address; }
         public int getType() { return DEVICE_TYPE_CLASSIC; }
+        public boolean isConnected(int t) { return false; }
         public boolean createBond(int t) { return true; }
     """,
     "android.bluetooth.BluetoothSocket": """
@@ -239,6 +275,7 @@ STUBS = {
         public boolean isEnabled() { return enabled; }
         public int getScanMode() { return scanMode; }
         public boolean isDiscovering() { return false; }
+        public int getProfileConnectionState(int p) { return 0; }
         public BluetoothDevice getRemoteDevice(byte[] addr) { return new BluetoothDevice(); }
         public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, java.util.UUID uuid) {
             return new BluetoothServerSocket();
@@ -253,23 +290,36 @@ STUBS = {
     "dev.idroid.panel.Device": """
         static final Device PHONE = new Device();
         static final Device WATCH = new Device();
+        static final Device MAC = new Device();
         static Device active = PHONE;
         static Device current(android.content.Context c) { return active; }
     """,
     "dev.idroid.panel.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter = new android.bluetooth.BluetoothAdapter();
         static boolean permitted = true;
+        static boolean deviceSupported(Device d) { return d == Device.PHONE || d == Device.MAC; }
         static boolean permitted(android.content.Context c) { return permitted; }
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return adapter; }
+        boolean notifyHostA2dpConnected(byte[] addr) { return false; }
     """,
     "dev.idroid.panel.BluetoothInquiry": """
         static boolean idle(android.content.Context c, android.bluetooth.BluetoothAdapter a) { return true; }
         static int deviceClass(android.bluetooth.BluetoothClass cls) { return cls.getDeviceClass(); }
+        static void noteHostActivity(long ms) {}
     """,
     "dev.idroid.panel.BluetoothOutput": """
+        interface LifecycleListener {
+            void onEnded(BluetoothOutput output, android.bluetooth.BluetoothDevice dev, boolean manual);
+        }
         BluetoothOutput(android.content.Context c, android.bluetooth.BluetoothDevice d,
                 android.net.LocalSocket s, BluetoothCarPlay.Session car) {}
+        BluetoothOutput(android.content.Context c, android.bluetooth.BluetoothDevice d,
+                android.net.LocalSocket s, BluetoothCarPlay.Session car,
+                boolean incomingAudio, LifecycleListener listener) {}
+        static android.bluetooth.BluetoothDevice active(android.content.Context c, android.bluetooth.BluetoothAdapter a) { return null; }
         static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return 16; }
+        static String describeKeySizeFailure(android.content.Context c, android.bluetooth.BluetoothDevice d) { return ""; }
+        boolean isDevice(android.bluetooth.BluetoothDevice d) { return false; }
         boolean focus(boolean foreground) { return foreground; }
         void stop() {}
         public void run() {}
@@ -510,7 +560,8 @@ class BluetoothPairingFocusTest(unittest.TestCase):
             }
             for qualified, body in STUBS.items():
                 package, name = qualified.rsplit(".", 1)
-                decl = f"package {package}; public class {name}{base.get(name, '')} {{{body}}}\n"
+                kind = "interface" if name == "SharedPreferences" else "class"
+                decl = f"package {package}; public {kind} {name}{base.get(name, '')} {{{body}}}\n"
                 (folder / (name + ".java")).write_text(decl)
             (folder / "PairingReplay.java").write_text(DRIVER)
             sources = [PANEL / (name + ".java") for name in

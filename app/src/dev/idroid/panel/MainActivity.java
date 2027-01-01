@@ -80,13 +80,13 @@ public class MainActivity extends Activity {
     private boolean guestBooted;
     private final BluetoothPower bluetooth = new BluetoothPower(this);
     private MotionLink motionLink;
-    private AudioLink sound;
+    private volatile AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
-    private VolumeLink volume;          // iOS's volume, for the phone's media volume
+    private volatile VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
     private int maxVolume;
-    private float guestVolume = -1;  // iOS's, the last said
+    private volatile float guestVolume = -1;  // iOS's, the last said
     // What the phone last told iOS. Kept on disk: an app that starts again has no link that
     // went, and the phone's volume may have moved while it was not applying iOS's.
     private volatile float sentVolume = -1;
@@ -1006,6 +1006,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (mac && (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN
+                || e.getActionMasked() == android.view.MotionEvent.ACTION_UP))
+            bluetooth.input();
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchTaken = false;
         else if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) touchTaken = true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
@@ -1017,6 +1020,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if (mac && (e.getActionMasked() == android.view.MotionEvent.ACTION_BUTTON_PRESS
+                || e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN))
+            bluetooth.input();
         if (!watch && !mac && ((e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e))
                 || gamepad.motion(e))) return true;
         return super.dispatchGenericMotionEvent(e);
@@ -1757,6 +1763,13 @@ public class MainActivity extends Activity {
         AudioLink held = BackgroundService.takeAudio();  // it played on while the panel was away
         final AudioLink startSound = held != null ? held : new AudioLink();
         sound = startSound;
+        if (mac) {
+            BluetoothOutput.setActiveListener(this::onMacBluetoothAudioActiveChanged);
+            if (BluetoothOutput.isMacAudioActive()) {
+                startSound.setMacBluetoothActive(this, true);
+                if (guestVolume >= 0) startSound.setPinnedSpeakerVolume(guestVolume);
+            }
+        }
         syncGuestDisplay();
         if (!watch) {
             getSystemService(android.hardware.input.InputManager.class).registerInputDeviceListener(inputDevices, volumeHandler);
@@ -1955,6 +1968,12 @@ public class MainActivity extends Activity {
             panel.sampleFrames();
             syncDisplayRefreshRate();
             if (bootHelp != null && resumed && !isInPictureInPictureMode()) bootHelp.update();
+            if (mac && BluetoothOutput.isMacAudioActive()) {
+                // BluetoothOutput's AVRCP channel owns Android bt_a2dp volume sync; never leak
+                // Bluetooth headset volume changes into iDroid Speakers (/dev/idroid-volume).
+                volumeHandler.postDelayed(this, 1000);
+                return;
+            }
             float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
             boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
             // Not before the answer to whose volume is newer: until then the phone's step is
@@ -1973,15 +1992,40 @@ public class MainActivity extends Activity {
         }
     };
 
-    /** Retain the existing route-change policy on macOS and watchOS. */
+    /** Retain the existing route-change policy on watchOS; macOS and iOS let Android keep per-output volumes. */
     private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { update(); }
         @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { update(); }
         private void update() {
             if (!watch && !mac && sound != null) sound.devicesChanged(MainActivity.this);
-            if (mac || watch) applyGuestVolume();
+            if (mac && sound != null && BluetoothOutput.isMacAudioActive())
+                sound.setMacBluetoothActive(MainActivity.this, true);
+            if (watch) applyGuestVolume();
         }
     };
+
+    private volatile float macSeedVolume = -1f;
+    private volatile long macSeedAt;
+
+    private void onMacBluetoothAudioActiveChanged(boolean btActive) {
+        AudioLink s = sound;
+        if (s != null) {
+            s.setMacBluetoothActive(this, btActive);
+            if (btActive && guestVolume >= 0) s.setPinnedSpeakerVolume(guestVolume);
+        }
+        if (!btActive && mac && audio != null && maxVolume > 0) {
+            // Returning to speaker-only sync: align macOS Speaker with Android's current stream
+            // without overwriting Android's remembered speaker volume with a stale guest level.
+            float cur = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+            sentVolume = cur;
+            saveSentVolume(cur);
+            guestVolume = cur;
+            macSeedVolume = cur;
+            macSeedAt = android.os.SystemClock.uptimeMillis();
+            VolumeLink l = volume;
+            if (l != null) l.set(cur);
+        }
+    }
 
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
@@ -2011,13 +2055,23 @@ public class MainActivity extends Activity {
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */
     private void syncMacVolume() {
         volumeAtHide = -1;  // answered here: the phone's volume is the Mac's
+        if (BluetoothOutput.isMacAudioActive()) {
+            // BluetoothOutput AVRCP owns Android bt_a2dp volume; do not push bt_a2dp into Speaker.
+            muteReplay = true;
+            linkDecided = true;
+            return;
+        }
         float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
         sentVolume = v;
         saveSentVolume(v);
+        macSeedVolume = v;
+        macSeedAt = android.os.SystemClock.uptimeMillis();
         // The Mac has just been seeded: the level the kernel kept from before the connection
         // is older than that seed and is not to be applied on top of it.
         muteReplay = true;
         guestVolume = v;
+        AudioLink s = sound;
+        if (s != null) s.setPinnedSpeakerVolume(v);
         VolumeLink l = volume;
         if (l != null) l.set(v);
         linkDecided = true;  // published when the seed is out: no poll interleaves the answer
@@ -2074,6 +2128,26 @@ public class MainActivity extends Activity {
             muteReplay = false;  // no replay came: a record of iOS's own is not one to drop
         }
         guestVolume = v;
+        if (mac) {
+            AudioLink s = sound;
+            if (s != null) s.setPinnedSpeakerVolume(v);
+            if (BluetoothOutput.isMacAudioActive()) {
+                // While macOS Bluetooth audio (AVRCP) is active, VolumeLink only drives
+                // iDroid Speakers (pinned AudioLink track) and must never touch bt_a2dp.
+                return;
+            }
+            if (!replay && macSeedVolume >= 0
+                    && android.os.SystemClock.uptimeMillis() - macSeedAt < 2500
+                    && VolumeSync.hasChanged(v, macSeedVolume, maxVolume)) {
+                // coreaudiod restores Speaker's saved DeviceSettings.plist value right after boot;
+                // preserve Android's live media volume and re-seed macOS Speaker instead.
+                guestVolume = macSeedVolume;
+                if (s != null) s.setPinnedSpeakerVolume(macSeedVolume);
+                VolumeLink l = volume;
+                if (l != null) l.set(macSeedVolume);
+                return;
+            }
+        }
         guestAt = android.os.SystemClock.uptimeMillis();
         float applied = VolumeSync.quantize(v, maxVolume);
         sentVolume = applied;  // what the phone actually holds after step quantization
@@ -2186,6 +2260,7 @@ public class MainActivity extends Activity {
                 panel.lockGuest();
         }
         unregisterLockReceiver();
+        if (mac) BluetoothOutput.setActiveListener(null);
         bluetooth.stop();
         guestBooted = false;
         if (mic != null) { mic.focus(false); mic = null; }

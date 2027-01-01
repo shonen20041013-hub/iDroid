@@ -7,6 +7,7 @@ import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanRecord;
@@ -44,7 +45,15 @@ final class BluetoothLink {
     private final BluetoothDiscovery offers = new BluetoothDiscovery();
 
     static File path(Context c) {
-        return new File(Device.PHONE.home(c), "discovery.sock");
+        return new File(Kernel.home(c), "discovery.sock");
+    }
+
+    static boolean deviceSupported(Device d) {
+        return d == Device.PHONE || d == Device.MAC;
+    }
+
+    static boolean guestReady(Context c) {
+        return Device.current(c) == Device.MAC ? !Kernel.ended() : HomeReady.isSince(c, 0);
     }
 
     static boolean supported(Context c) {
@@ -79,7 +88,7 @@ final class BluetoothLink {
     }
 
     static BluetoothLink open(Activity c, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
-        if (!supported(c) || Device.current(c) != Device.PHONE) return null;
+        if (!supported(c) || !deviceSupported(Device.current(c))) return null;
         try {
             return new BluetoothLink(c, powerOn, reconcile, pairing);
         } catch (ErrnoException | IOException | RuntimeException e) {
@@ -94,7 +103,7 @@ final class BluetoothLink {
     private final LocalSocket bound;
     private final LocalServerSocket listener;
     private volatile boolean closed;
-    private LocalSocket current, le, classic, visibility, gatt;
+    private LocalSocket current, le, classic, visibility, gatt, monitor;
     private final BluetoothDiscovery.Peers<Peripheral> peers = new BluetoothDiscovery.Peers<>();
     private boolean awaitingAccess;
 
@@ -118,6 +127,7 @@ final class BluetoothLink {
             socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             server = new LocalServerSocket(socket.getFileDescriptor());
             bound = socket;
+            Log.i(TAG, "BluetoothLink listening on " + path.getPath());
             listener = server;
             new Thread(this::serve, "bluetooth-discovery").start();
         } catch (IOException | RuntimeException | Error e) {
@@ -144,7 +154,28 @@ final class BluetoothLink {
         if (classic != null) shutdown(classic.getFileDescriptor());
         if (visibility != null) shutdown(visibility.getFileDescriptor());
         if (gatt != null) shutdown(gatt.getFileDescriptor());
+        if (monitor != null) {
+            shutdown(monitor.getFileDescriptor());
+            try { monitor.close(); } catch (IOException ignored) { }
+            monitor = null;
+        }
         peers.clear();
+    }
+
+    /** Push a 7-byte host A2DP reconnect notice ('N' + 6B MAC) to macOS ikernel. */
+    synchronized boolean notifyHostA2dpConnected(byte[] address) {
+        if (closed || monitor == null || address == null || address.length != 6) return false;
+        byte[] msg = new byte[7];
+        msg[0] = 'N';
+        System.arraycopy(address, 0, msg, 1, 6);
+        try {
+            return Os.write(monitor.getFileDescriptor(), msg, 0, msg.length) == msg.length;
+        } catch (ErrnoException | IOException | RuntimeException e) {
+            shutdown(monitor.getFileDescriptor());
+            try { monitor.close(); } catch (IOException ignored) { }
+            monitor = null;
+            return false;
+        }
     }
 
     void input() {
@@ -219,7 +250,7 @@ final class BluetoothLink {
         BluetoothDiscovery.Request request = discovery.request(now);
         BluetoothDiscovery.Request search = inquiry.request(now);
         BluetoothDiscovery.Request offer = offers.request(now);
-        if (!HomeReady.isSince(activity, 0)) return false;
+        if (!guestReady(activity)) return false;
         StructPollfd p = new StructPollfd();
         p.fd = fd;
         p.events = (short) OsConstants.POLLIN;
@@ -228,17 +259,23 @@ final class BluetoothLink {
         // 'P' for power, 'I' for Inquiry, 'V' for visibility, 'C' for Classic, 'G' for GATT.
         // A silent connection is LE. Ignore transient filter changes.
         boolean explicit = Os.poll(fds, 350) != 0;
+        boolean macForeground = Device.current(activity) == Device.MAC && activity.hasWindowFocus();
         if (explicit) {
             byte[] msg = new byte[9];
             if (closed || (p.revents & OsConstants.POLLIN) == 0) return false;
             int length = Os.read(fd, msg, 0, msg.length);
-            // 'C' identifies a selected Classic audio result. Like a
-            // visibility offer, this can outlive focus during Android's UI.
-            if (length == 7 && msg[0] == 'C') {
+            // 'C' identifies a selected Classic audio result; 'A' is a macOS incoming audio reconnect.
+            if (length == 7 && (msg[0] == 'C' || msg[0] == 'A')) {
                 byte[] requestBytes = Arrays.copyOf(msg, length);
+                boolean incoming = msg[0] == 'A';
                 activity.runOnUiThread(() -> {
-                    if (!closed) pairing.select(peer, requestBytes, now);
-                    else try { peer.close(); } catch (IOException ignored) { }
+                    if (closed) {
+                        try { peer.close(); } catch (IOException ignored) { }
+                    } else if (incoming) {
+                        pairing.incomingAudio(peer, requestBytes);
+                    } else {
+                        pairing.select(peer, requestBytes, now);
+                    }
                 });
                 return true;
             }
@@ -253,6 +290,22 @@ final class BluetoothLink {
                 }
             }
             if (length != 1) return false;
+            if (msg[0] == 'M') {
+                if (Device.current(activity) != Device.MAC) return false;
+                synchronized (this) {
+                    if (closed) return false;
+                    if (monitor != null) {
+                        shutdown(monitor.getFileDescriptor());
+                        try { monitor.close(); } catch (IOException ignored) { }
+                    }
+                    monitor = peer;
+                }
+                Log.i(TAG, "macOS Bluetooth monitor channel connected");
+                activity.runOnUiThread(() -> {
+                    if (!closed) pairing.onMacMonitorConnected();
+                });
+                return true;
+            }
             if (msg[0] == 'J') {
                 // Only an accepted, foreground Inquiry can start an iAP
                 // listener. This second socket survives Inquiry Complete.
@@ -296,16 +349,34 @@ final class BluetoothLink {
                     activity.runOnUiThread(() -> { if (!closed) reconcile.run(); });
                 }
             }
-            if (msg[0] != 'I' || !search.hasInput() || Os.poll(fds, 350) != 0) return false;
+            boolean macInquiryAllowed = false;
+            if (msg[0] == 'I' && macForeground) {
+                BluetoothAdapter adapter = adapter(activity);
+                boolean a2dpUp = adapter != null
+                        && adapter.getProfileConnectionState(BluetoothProfile.A2DP)
+                                == BluetoothProfile.STATE_CONNECTED;
+                macInquiryAllowed = a2dpUp || inquiry.recentInput(now, 15_000);
+            }
+            if (msg[0] != 'I' || (!search.hasInput() && !macInquiryAllowed) || Os.poll(fds, 350) != 0) return false;
         }
         synchronized (this) {
             if (closed) return false;
             if (explicit) {
                 // A skipped inquiry consumes the tap but no radio-start slot.
-                if (!inquiry.consume(search) || classic != null) return false;
+                if (classic != null) return false;
+                boolean macInquiryAllowed = macForeground && (inquiry.recentInput(now, 15_000)
+                        || (adapter(activity) != null
+                                && adapter(activity).getProfileConnectionState(BluetoothProfile.A2DP)
+                                        == BluetoothProfile.STATE_CONNECTED));
+                if (!macInquiryAllowed && !inquiry.consume(search)) return false;
+                if (search.hasInput()) inquiry.consume(search);
                 classic = peer;
             } else {
-                if (le != null || !discovery.reserve(request)) return false;
+                if (le != null) return false;
+                boolean reserved = request.hasInput()
+                        ? discovery.reserve(request)
+                        : (macForeground && discovery.reserveForeground(now));
+                if (!reserved) return false;
                 peers.begin(SystemClock.elapsedRealtime());
                 le = peer;
             }
