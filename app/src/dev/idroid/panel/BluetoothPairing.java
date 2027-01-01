@@ -752,7 +752,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     private boolean current() {
-        return Kernel.generation() == boot && BluetoothLink.deviceSupported(Device.current(activity))
+        return Kernel.generation() == boot && BluetoothLink.guest(Device.current(activity))
                 && !activity.isFinishing() && !activity.isDestroyed() && !activity.isInPictureInPictureMode();
     }
 

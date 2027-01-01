@@ -378,13 +378,14 @@ STUBS = {
         static final Device MAC = new Device();
         static Device active = PHONE;
         static Device current(android.content.Context c) { return active; }
+        boolean iphone() { return this == PHONE; }
     """,
     "dev.idroid.panel.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter = new android.bluetooth.BluetoothAdapter();
         static boolean permitted = true;
         int notifyCount;
         byte[] lastNotifiedAddress;
-        static boolean deviceSupported(Device d) { return d == Device.PHONE || d == Device.MAC; }
+        static boolean guest(Device d) { return d == Device.PHONE || d == Device.MAC; }
         static boolean permitted(android.content.Context c) { return permitted; }
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return adapter; }
         boolean notifyHostA2dpConnected(byte[] addr) {

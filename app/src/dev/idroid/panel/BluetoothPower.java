@@ -106,7 +106,7 @@ final class BluetoothPower {
 
     private void off() {
         if (link != null) link.accessResult(false);
-        if (Device.current(activity) == Device.PHONE)
+        if (Device.current(activity).iphone())
             Installer.quickAction(activity, (byte)'B');  // guest BluetoothManager only
     }
 
@@ -150,7 +150,7 @@ final class BluetoothPower {
     private boolean finish(int request) {
         if (pending != request) return false;
         pending = 0;
-        if (Kernel.generation() == boot && BluetoothLink.deviceSupported(Device.current(activity))
+        if (Kernel.generation() == boot && BluetoothLink.guest(Device.current(activity))
                 && !activity.isFinishing() && !activity.isDestroyed()) return true;
         if (link != null) link.accessResult(false);
         return false;

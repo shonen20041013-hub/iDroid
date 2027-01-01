@@ -167,7 +167,7 @@ import android.content.Context;
 final class BluetoothLink {
     static BluetoothLink lastOpened;
     int closeCalls;
-    static boolean deviceSupported(Device d) { return d == Device.PHONE || d == Device.MAC; }
+    static boolean guest(Device d) { return d == Device.PHONE || d == Device.MAC; }
     static boolean guestReady(Context c) { return HomeReady.isSince(c, 0); }
     static BluetoothLink open(Activity a, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
         lastOpened = new BluetoothLink();
@@ -200,6 +200,7 @@ import android.content.Context;
 enum Device {
     PHONE, MAC;
     static Device current(Context c) { return PHONE; }
+    boolean iphone() { return this == PHONE; }
 }
 """,
     "dev/idroid/panel/Dialogs.java": """
