@@ -1558,8 +1558,10 @@ func TestMacHFPDelay(t *testing.T) {
 	text := make([]byte, 512)
 	put := func(i int, w uint32) { le.PutUint32(text[i:], w) }
 	put(0, 0xd2800000) // mov x0, #0
-	put(4, 0x52800001|(1_000_000_000&65535)<<5)
-	put(8, 0x72a00001|(1_000_000_000>>16)<<5)
+	// Start from a previously patched 60 s retry; with com.apple.bluetoothd enabled on macOS,
+	// macHFPDelay must restore the firmware's original 1 s retry delay.
+	put(4, 0xd2a00001|((60_000_000_000>>16)&65535)<<5)
+	put(8, 0xf2c00001|((60_000_000_000>>32)&65535)<<5)
 	put(12, 0x94000000)
 	put(64, branch(64, 128)|0x80000000)
 	put(68, branch(68, 0))
@@ -1571,9 +1573,25 @@ func TestMacHFPDelay(t *testing.T) {
 	if !ok || p.addr != base+4 {
 		t.Fatal("missing retry delay")
 	}
-	delay := uint64(p.words[0]>>5&65535)<<16 | uint64(p.words[1]>>5&65535)<<32
-	if delay != 60_000_000_000&^65535 {
-		t.Fatalf("delay %d ns", delay)
+	delay := uint64(p.words[0]>>5&65535) | uint64(p.words[1]>>5&65535)<<16
+	if delay != 1_000_000_000 {
+		t.Fatalf("restored delay %d ns, want 1000000000", delay)
+	}
+	// Verify the reverse direction still stretches 1 s -> 60 s if bluetoothd is disabled.
+	origDisabled := macDisabledDaemons["com.apple.bluetoothd"]
+	macDisabledDaemons["com.apple.bluetoothd"] = true
+	pSlow, okSlow := macHFPDelay(text, base)
+	if origDisabled {
+		macDisabledDaemons["com.apple.bluetoothd"] = true
+	} else {
+		delete(macDisabledDaemons, "com.apple.bluetoothd")
+	}
+	if !okSlow || pSlow.addr != base+4 {
+		t.Fatal("missing disabled-bluetoothd retry delay")
+	}
+	slowDelay := uint64(pSlow.words[0]>>5&65535)<<16 | uint64(pSlow.words[1]>>5&65535)<<32
+	if slowDelay != 60_000_000_000&^65535 {
+		t.Fatalf("disabled-bluetoothd delay %d ns", slowDelay)
 	}
 	// Exercise selection and patching through the main cache's image table.
 	oldPatches, oldAudio := activePatches, macBluetoothAudio

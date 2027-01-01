@@ -2457,7 +2457,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		"Library/Apple/System/Library/PrivateFrameworks/DeviceInterface.framework/Support",
 		"Library/LaunchAgents",
 		"Library/Application Support/iDroid",
-		"System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/Contents",
+		"System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver/Contents",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
 			t.Fatal(err)
@@ -2796,11 +2796,11 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		}
 	}
 
-	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")); !os.IsNotExist(err) {
-		t.Errorf("expected BTAudioHALPlugin.driver moved out of HAL dir (err=%v)", err)
+	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")); err != nil {
+		t.Errorf("expected BTAudioHALPlugin.driver restored into HAL dir: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver")); err != nil {
-		t.Errorf("expected BTAudioHALPlugin.driver archived under HAL.disabled: %v", err)
+	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver")); !os.IsNotExist(err) {
+		t.Errorf("expected BTAudioHALPlugin.driver moved out of HAL.disabled (err=%v)", err)
 	}
 
 	// Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
