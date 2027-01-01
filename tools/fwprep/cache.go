@@ -1924,7 +1924,8 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 // mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols;
 // mac-6: opacity of vibrant text.
 // mac-7: back off BluetoothAudio HFP discovery.
-const macCachePatchVersion = "mac-7\n"
+// mac-8: restore BluetoothAudio HFP discovery now that bluetoothd runs on macOS.
+const macCachePatchVersion = "mac-8\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -2120,7 +2121,8 @@ func refreshMacCachePatches(root string) error {
 	}
 	// mac-4 already has the data repairs. The code-only upgrades after it need not
 	// rewrite preferences or rebuild the launchd directories a second time.
-	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" && string(previous) != "mac-6\n" {
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" &&
+		string(previous) != "mac-6\n" && string(previous) != "mac-7\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}
