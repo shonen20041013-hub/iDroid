@@ -822,6 +822,10 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.sirittsd":                         true,
 	"com.apple.SiriTTSTrainingAgent":             true,
 	"com.apple.sysextd":                          true,
+	// No EndpointSecurityDriver kext exists under ikernel (and ES syscalls return ENOSYS);
+	// without pruning, a boot Mach message leaves endpointsecurityd timing out after 30 s
+	// and exiting with exit(35) in a continuous respawn loop, and SIP clears runtime disables.
+	"com.apple.endpointsecurity.endpointsecurityd": true,
 	"com.apple.mdmclient.daemon":                 true,
 	"com.apple.mdmclient.daemon.runatboot":       true,
 	"com.apple.metadata.mds":                     true,
@@ -947,6 +951,10 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.AppSSOAgent":                                  true,
 	"com.apple.AirPlayUIAgent":                               true,
 	"com.apple.rapportd":                                     true,
+	// audioaccessoryd (launched on macOS by com.apple.cloudpaird.plist under Label
+	// com.apple.BTServer.cloudpairing) is kept on demand now that bluetoothd runs on macOS
+	// (required for AirPods accessory controls and Sound Settings / Control Center routing).
+	"com.apple.accessibility.heard":                          true,
 	"com.apple.routined":                                     true,
 	"com.apple.amsaccountsd":                                 true,
 	"com.apple.amsengagementd":                               true,
@@ -993,6 +1001,9 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.GameController.gamecontrolleragentd":          true,
 	"com.apple.spindump_agent":                               true,
 	"com.apple.symptomsd-diag.agent":                         true,
+	"com.apple.analyticsagent":                               true,
+	"com.apple.diagnostics_agent":                            true,
+	"com.apple.metrickitd":                                   true,
 	"com.apple.accessibility.axassetsd":                      true,
 }
 
@@ -1008,7 +1019,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-23\n"
+const macLaunchdPruneVersion = "mac-24\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -1926,10 +1937,12 @@ func removeLegacyMacDesktopBackdrop(root string) error {
 }
 
 const (
-	macDefaultUser           = "darwin"
-	macDefaultPassword       = "darwin"
-	macPasswordHint          = "Password: darwin"
-	macDarwinGUID            = "DAC00501-0000-4000-8000-000000000501"
+	macDefaultUser             = "darwin"
+	macDefaultPassword         = "darwin"
+	macPasswordHint            = "Password: darwin"
+	macShadowHashAuth          = ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>"
+	macDisabledSecureTokenAuth = ";DisabledTags;SecureToken"
+	macDarwinGUID              = "DAC00501-0000-4000-8000-000000000501"
 	macAdminGroupGUID        = "DAC00080-0000-4000-8000-000000000080"
 	macDeveloperGroupGUID    = "DAC00204-0000-4000-8000-000000000204"
 	macLoginHintStamp        = "System/Library/Caches/idroid/login-hint.version"
@@ -2170,7 +2183,8 @@ func macDefaultUserRecord() (map[string]any, error) {
 		"generateduid":          []string{macDarwinGUID},
 		"record_daemon_version": []string{"10070000"},
 		"authentication_authority": []string{
-			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+			macShadowHashAuth,
+			macDisabledSecureTokenAuth,
 		},
 		"ShadowHashData":    [][]byte{shadowBytes},
 		"accountPolicyData": [][]byte{macDefaultAccountPolicy()},
@@ -2264,18 +2278,27 @@ func refreshMacDarwinShadowHash(root string) error {
 		return errors.New("decode darwin.plist: empty user record")
 	}
 	changed := false
+	auths := plistStringSlice(userRec["authentication_authority"])
 	hasShadowAuth := false
-	for _, a := range plistStringSlice(userRec["authentication_authority"]) {
+	hasDisabledSecureToken := false
+	for _, a := range auths {
 		if strings.Contains(a, ";ShadowHash;") {
 			hasShadowAuth = true
-			break
+		}
+		if strings.HasPrefix(a, ";DisabledTags;") && strings.Contains(a, "SecureToken") {
+			hasDisabledSecureToken = true
 		}
 	}
 	if !hasShadowAuth {
-		userRec["authentication_authority"] = []string{
-			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
-		}
+		auths = append(auths, macShadowHashAuth)
 		changed = true
+	}
+	if !hasDisabledSecureToken {
+		auths = append(auths, macDisabledSecureTokenAuth)
+		changed = true
+	}
+	if changed {
+		userRec["authentication_authority"] = auths
 	}
 	if !macUserHasValidShadowHash(userRec) {
 		shadowBytes, err := macDefaultShadowHash()
@@ -2356,7 +2379,8 @@ func resetMacDarwinPassword(root string) error {
 			userRec["generateduid"] = []string{macDarwinGUID}
 		}
 		userRec["authentication_authority"] = []string{
-			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+			macShadowHashAuth,
+			macDisabledSecureTokenAuth,
 		}
 		userRec["ShadowHashData"] = [][]byte{shadowBytes}
 		userRec["accountPolicyData"] = [][]byte{macDefaultAccountPolicy()}
@@ -3207,6 +3231,9 @@ func macScaleResolutions(w, h uint32) [][2]uint32 {
 			candidates = append(candidates, [2]uint32{evenRound(w, f[0], f[1]), evenRound(h, f[0], f[1])})
 		}
 	}
+	// Always include the panel's own pixel size so high-resolution 3:2, 4:3, and 16:10
+	// panels larger than the fixed table entries still expose their native 2.0x HiDPI mode.
+	candidates = append(candidates, [2]uint32{w, h})
 	seen := map[[2]uint32]bool{}
 	out := make([][2]uint32, 0, len(candidates))
 	for _, r := range candidates {

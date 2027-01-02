@@ -975,6 +975,82 @@ func TestMacVibrantTextUpgrade(t *testing.T) {
 	}
 }
 
+func TestMacHardwareCursorUpgrade(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	const nop = 0xD503201F
+	digest := sha256.Sum256(le.AppendUint32(nil, nop))
+	nopSum := hex.EncodeToString(digest[:])
+
+	sites := []struct {
+		addr uint64
+		want uint32
+	}{
+		{0x18E0C8A64, 0xD2E81008},
+		{0x18E0B55EC, 0x52804008},
+		{0x18E0B5600, 0x52804008},
+	}
+	for _, s := range sites {
+		i := slices.IndexFunc(macCodePatches, func(p codePatch) bool { return p.addr == s.addr })
+		if i < 0 {
+			t.Fatalf("missing macCodePatches entry for %#x", s.addr)
+		}
+		origSum := macCodePatches[i].sum
+		defer func(idx int, sum string) { macCodePatches[idx].sum = sum }(i, origSum)
+		macCodePatches[i].sum = nopSum
+	}
+
+	root, index, _ := macIconRetryFixture(t)
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if err := os.WriteFile(stamp, []byte("mac-7\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(root, "System/Library/dyld/dyld_shared_cache_arm64e")
+	const mapAddr = 0x18E0B5000
+	const mapSize = 0x15000
+	const mapOff = 0x1000
+	b := make([]byte, mapOff+mapSize)
+	orig, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(b, orig[:0x1000])
+	le.PutUint64(b[0x100:], mapAddr)
+	le.PutUint64(b[0x108:], mapSize)
+	le.PutUint64(b[0x110:], mapOff)
+	for _, s := range sites {
+		le.PutUint32(b[mapOff+(s.addr-mapAddr):], nop)
+	}
+	if err := os.WriteFile(cache, b, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sites {
+		if w := le.Uint32(got[mapOff+(s.addr-mapAddr):]); w != s.want {
+			t.Fatalf("site %#x = %#08x, want %#08x", s.addr, w, s.want)
+		}
+	}
+	if st, err := os.ReadFile(stamp); err != nil || string(st) != macCachePatchVersion {
+		t.Fatalf("stamp = %q (%v), want %q", st, err, macCachePatchVersion)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Users")); !os.IsNotExist(err) {
+		t.Errorf("data repairs should not re-run on upgrade from mac-7")
+	}
+	if _, err := os.Stat(index); err != nil {
+		t.Errorf("non-pending store.index should be preserved on upgrade from mac-7: %v", err)
+	}
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatalf("second refreshMacCachePatches at %q should be a no-op: %v", macCachePatchVersion, err)
+	}
+}
+
 func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	old := activePatches
 	defer func() {
@@ -1690,85 +1766,89 @@ func TestMacHFPDelayUpgradeFromMac7(t *testing.T) {
 	oldPatches, oldAudio := activePatches, macBluetoothAudio
 	defer func() { activePatches, macBluetoothAudio = oldPatches, oldAudio }()
 
-	root := t.TempDir()
-	write := func(rel string, data []byte, mode os.FileMode) {
-		t.Helper()
-		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, data, mode); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("System/Library/CoreServices/SystemVersion.plist",
-		[]byte(`<plist version="1.0"><dict><key>ProductName</key><string>macOS</string></dict></plist>`), 0o644)
-	const stampRel = "System/Library/Caches/idroid/cache-patches.version"
-	write(stampRel, []byte("mac-7\n"), 0o644)
-	// Canary icon index and WindowServer pref must stay untouched on a code-only mac-7 -> mac-8 upgrade.
-	const canaryIcon = "private/var/folders/ab/user/C/com.apple.iconservices/store.index"
-	write(canaryIcon, []byte("kept-index"), 0o600)
-	const wsPref = "Library/Preferences/com.apple.WindowServer.plist"
-	write(wsPref, []byte("kept-pref"), 0o644)
+	for _, prior := range []string{"mac-7\n", "mac-8\n"} {
+		t.Run(strings.TrimSpace(prior), func(t *testing.T) {
+			root := t.TempDir()
+			write := func(rel string, data []byte, perm os.FileMode) {
+				t.Helper()
+				p := filepath.Join(root, rel)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, data, perm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("System/Library/CoreServices/SystemVersion.plist",
+				[]byte(`<plist version="1.0"><dict><key>ProductName</key><string>macOS</string></dict></plist>`), 0o644)
+			const stampRel = "System/Library/Caches/idroid/cache-patches.version"
+			write(stampRel, []byte(prior), 0o644)
+			// Canary icon index and WindowServer pref must stay untouched on code-only mac-7/mac-8 -> mac-9 upgrade.
+			const canaryIcon = "private/var/folders/ab/user/C/com.apple.iconservices/store.index"
+			write(canaryIcon, []byte("kept-index"), 0o600)
+			const wsPref = "Library/Preferences/com.apple.WindowServer.plist"
+			write(wsPref, []byte("kept-pref"), 0o644)
 
-	const base = 0x10000
-	text := make([]byte, 512)
-	put := func(i int, w uint32) { le.PutUint32(text[i:], w) }
-	put(0, 0xd2800000)
-	put(4, 0xd2a00001|((60_000_000_000>>16)&65535)<<5)
-	put(8, 0xf2c00001|((60_000_000_000>>32)&65535)<<5)
-	put(12, 0x94000000)
-	put(64, branch(64, 128)|0x80000000)
-	put(68, branch(68, 0))
-	page, add := adrpAdd(base+148, 3, base+256)
-	put(148, page)
-	put(152, add)
-	copy(text[256:], "Error getting controller info to determine HFP support")
+			const base = 0x10000
+			text := make([]byte, 512)
+			put := func(i int, w uint32) { le.PutUint32(text[i:], w) }
+			put(0, 0xd2800000)
+			put(4, 0xd2a00001|((60_000_000_000>>16)&65535)<<5)
+			put(8, 0xf2c00001|((60_000_000_000>>32)&65535)<<5)
+			put(12, 0x94000000)
+			put(64, branch(64, 128)|0x80000000)
+			put(68, branch(68, 0))
+			page, add := adrpAdd(base+148, 3, base+256)
+			put(148, page)
+			put(152, add)
+			copy(text[256:], "Error getting controller info to determine HFP support")
 
-	cache := make([]byte, 4096+len(text))
-	copy(cache, "dyld_v1  arm64e")
-	id, err := hex.DecodeString(macCacheUUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copy(cache[0x58:], id)
-	le.PutUint32(cache[0x10:], 0x200)
-	le.PutUint32(cache[0x14:], 1)
-	le.PutUint64(cache[0x200:], base)
-	le.PutUint64(cache[0x208:], uint64(len(text)))
-	le.PutUint64(cache[0x210:], 4096)
-	le.PutUint32(cache[0x21c:], 5)
-	le.PutUint32(cache[0x1c0:], 0x300)
-	le.PutUint32(cache[0x1c4:], 1)
-	le.PutUint64(cache[0x300:], base)
-	le.PutUint32(cache[0x318:], 0x400)
-	copy(cache[0x400:], "/System/Library/PrivateFrameworks/BluetoothAudio.framework/Versions/A/BluetoothAudio")
-	copy(cache[4096:], text)
-	const cacheRel = "System/Library/dyld/dyld_shared_cache_arm64e"
-	write(cacheRel, cache, 0o644)
+			cache := make([]byte, 4096+len(text))
+			copy(cache, "dyld_v1  arm64e")
+			id, err := hex.DecodeString(macCacheUUID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			copy(cache[0x58:], id)
+			le.PutUint32(cache[0x10:], 0x200)
+			le.PutUint32(cache[0x14:], 1)
+			le.PutUint64(cache[0x200:], base)
+			le.PutUint64(cache[0x208:], uint64(len(text)))
+			le.PutUint64(cache[0x210:], 4096)
+			le.PutUint32(cache[0x21c:], 5)
+			le.PutUint32(cache[0x1c0:], 0x300)
+			le.PutUint32(cache[0x1c4:], 1)
+			le.PutUint64(cache[0x300:], base)
+			le.PutUint32(cache[0x318:], 0x400)
+			copy(cache[0x400:], "/System/Library/PrivateFrameworks/BluetoothAudio.framework/Versions/A/BluetoothAudio")
+			copy(cache[4096:], text)
+			const cacheRel = "System/Library/dyld/dyld_shared_cache_arm64e"
+			write(cacheRel, cache, 0o644)
 
-	if err := refreshMacCachePatches(root); err != nil {
-		t.Fatalf("refreshMacCachePatches from mac-7: %v", err)
-	}
-	gotCache, err := os.ReadFile(filepath.Join(root, cacheRel))
-	if err != nil {
-		t.Fatal(err)
-	}
-	w0 := le.Uint32(gotCache[4100:])
-	w1 := le.Uint32(gotCache[4104:])
-	restored := uint64(w0>>5&65535) | uint64(w1>>5&65535)<<16
-	if restored != 1_000_000_000 {
-		t.Fatalf("expected restored 1 s HFP delay after mac-7 upgrade, got %d ns", restored)
-	}
-	gotStamp, err := os.ReadFile(filepath.Join(root, stampRel))
-	if err != nil || string(gotStamp) != macCachePatchVersion {
-		t.Fatalf("stamp = %q (%v), want %q", gotStamp, err, macCachePatchVersion)
-	}
-	if b, err := os.ReadFile(filepath.Join(root, canaryIcon)); err != nil || string(b) != "kept-index" {
-		t.Errorf("code-only mac-7 upgrade unexpectedly touched icon index: %q (%v)", b, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(root, wsPref)); err != nil || string(b) != "kept-pref" {
-		t.Errorf("code-only mac-7 upgrade unexpectedly rewrote prefs via repairMacOSData: %q (%v)", b, err)
+			if err := refreshMacCachePatches(root); err != nil {
+				t.Fatalf("refreshMacCachePatches from %q: %v", prior, err)
+			}
+			gotCache, err := os.ReadFile(filepath.Join(root, cacheRel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w0 := le.Uint32(gotCache[4100:])
+			w1 := le.Uint32(gotCache[4104:])
+			restored := uint64(w0>>5&65535) | uint64(w1>>5&65535)<<16
+			if restored != 1_000_000_000 {
+				t.Fatalf("expected restored 1 s HFP delay after %q upgrade, got %d ns", prior, restored)
+			}
+			gotStamp, err := os.ReadFile(filepath.Join(root, stampRel))
+			if err != nil || string(gotStamp) != macCachePatchVersion {
+				t.Fatalf("stamp = %q (%v), want %q", gotStamp, err, macCachePatchVersion)
+			}
+			if b, err := os.ReadFile(filepath.Join(root, canaryIcon)); err != nil || string(b) != "kept-index" {
+				t.Errorf("code-only %q upgrade unexpectedly touched icon index: %q (%v)", prior, b, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(root, wsPref)); err != nil || string(b) != "kept-pref" {
+				t.Errorf("code-only %q upgrade unexpectedly rewrote prefs via repairMacOSData: %q (%v)", prior, b, err)
+			}
+		})
 	}
 }
 
