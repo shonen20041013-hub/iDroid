@@ -197,14 +197,19 @@ iPhone. It skips activation by the fuse state in the device tree, as 27.2.1 does
 MobileGestalt finds that state through `IORegistryEntryPropertyKeys`. The root's identity
 file gives `ikernel` the version, and `identity::older()` selects what differs:
 `kern.grade_cputype`, and HID reports with one header and 16.16 numbers (`hid_report_ios18`
-in `kernel/iokit.cpp`). Of the shared cache's code patches, only the two for a boot without
-a GPU are ported.
+in `kernel/iokit.cpp`). Its shared cache has code patches of its own (`phone18CodePatches`):
+the two for a boot without a GPU, which are the only ones ported from 27.2.1, and two that are
+made with a GPU as well (`withGPU`), for crashes of `backboardd` and of Camera.
 
 In the app it is a `Device` of its own, `PHONE_18` (`files/phone18/`), beside the iPhone with
 27.2.1 and its data. Both have the same model, so `files/device` and kept settings name it by
 `Device.key()`. `Device.iphone()` takes both; `Device.latest()` leaves it out where iDroid works
 inside 27's own programs: Bluetooth, CarPlay, the watch's link, AirDrop, the
 Dynamic Island, and screen sizes other than the iPhone 14's.
+
+On a fresh install the setup guide selects it where the iPhone's picture is the lighter one too
+(`DeviceTier`, 2x and 60 Hz): `Device.offer()`. Once a system was chosen, downloaded or set up,
+the guide selects none by itself.
 
 ### A third device: iPad (experimental)
 

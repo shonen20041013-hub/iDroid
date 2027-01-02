@@ -46,8 +46,8 @@ Apple's other systems are built on the same kernel, so iDroid runs them too: see
 
 | System | Device | Status | Download | Free storage |
 | --- | --- | --- | --- | --- |
-| **iOS 27.2.1** | iPhone 14 | Default, the most complete | 11 GB | 50 GB |
-| **iOS 18.6.2** | iPhone 14 | Supported, without some features (below) | 9 GB | 39 GB |
+| **iOS 27.2.1** | iPhone 14 | Default on faster phones, the most complete | 11 GB | 50 GB |
+| **iOS 18.6.2** | iPhone 14 | Default on slower phones, without some features (below) | 9 GB | 39 GB |
 | **iPadOS 27.2.1** | iPad mini (6th generation) | Supported | 10.5 GB | 50 GB |
 | **macOS 27.2.1** | MacBook Air (M1) | Experimental | 14 GB | 65 GB |
 | **watchOS 27.2** | Apple Watch Series 9 | Experimental | 5 GB | 24 GB |
@@ -60,7 +60,9 @@ downloads and prepares each of them on the phone. They are installed side by sid
 its own apps and data, and one runs at a time. In the experimental ones, some system services
 and apps do not work yet.
 
-iOS 18.6.2 is a second iPhone beside the first. Bluetooth, CarPlay, the Apple Watch link,
+iOS 18.6.2 is a second iPhone beside the first. Its visual effects are simpler, so the welcome
+screen selects it on a phone with 6 GB of memory or less, a 720p screen or a slower processor;
+iOS 27.2.1 is under **More systems** there. Bluetooth, CarPlay, the Apple Watch link,
 AirDrop to Quick Share, the Dynamic Island and other screen sizes than the iPhone 14's are made
 for iOS 27.2.1 and not offered there.
 
@@ -151,7 +153,7 @@ The in-app setup guide checks your device automatically. See
 
 ### Getting back to Android
 
-Leave iDroid the way you leave any app, with the Android home gesture or the recents button, then long press the iDroid icon on your home screen, open Settings, and scroll to the bottom of the first page. **Shut down all instances** stops the running systems, the GPU host and the background service, then closes the app, and you are back on Android. Apps and data stay where they are.
+Leave iDroid the way you leave any app, with the Android home gesture or the recents button, then long press the iDroid icon on your home screen, open Settings, and scroll to the bottom of the first page. **Shut down all instances** stops the running systems, the GPU host and the background service, then closes the app, and you are back on Android. Apps and data stay where they are. **Shut down** in iDroid's notification, once you expand it, is a shortcut to it. On Android 13 and later it is not there while Android shows media controls for iOS (**Play in the background**).
 
 The Android back button will not do it. On iPhone it sends the iOS home command, which keeps you inside.
 
