@@ -2,10 +2,15 @@
 
 package dev.idroid.panel;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Verifies two-way volume step quantization prevents 15-step Android vs 16-step iOS echo loops. */
 public final class VolumeSyncTest {
@@ -180,6 +185,170 @@ public final class VolumeSyncTest {
         macSync.onSeededAfterTransition(0.75f, 0.50f, max15, t0);
         check(!macSync.consumeStaleEcho(0.75f, max15, t0 + VolumeSync.MacSpeakerSync.STALE_ECHO_WINDOW_MS),
                 "selecting prior non-zero level after window expires with no echo is preserved");
+
+        testConcurrentInterleaving(max15, headsetA);
         System.out.println("VolumeSyncTest passed");
+    }
+
+    private static final class RecordingPort implements VolumeSync.MacSpeakerSync.VolumePort {
+        volatile float hostVolume = 0.5f;
+        volatile Runnable onSetPinned;
+        volatile Runnable onSendToGuest;
+        final List<Integer> hostStepsWritten = Collections.synchronizedList(new ArrayList<Integer>());
+        final List<Boolean> pinnedHistory = Collections.synchronizedList(new ArrayList<Boolean>());
+        final List<Float> pinnedGains = Collections.synchronizedList(new ArrayList<Float>());
+        final List<Float> sentToGuest = Collections.synchronizedList(new ArrayList<Float>());
+
+        @Override public float readHostVolume() { return hostVolume; }
+        @Override public void writeHostVolumeStep(int step) { hostStepsWritten.add(step); }
+        @Override public void setSpeakerPinned(boolean pinned) {
+            pinnedHistory.add(pinned);
+            Runnable hook = onSetPinned;
+            if (hook != null) {
+                onSetPinned = null;
+                hook.run();
+            }
+        }
+        @Override public void setPinnedSpeakerVolume(float volume) { pinnedGains.add(volume); }
+        @Override public void sendToGuest(float volume) {
+            sentToGuest.add(volume);
+            Runnable hook = onSendToGuest;
+            if (hook != null) {
+                onSendToGuest = null;
+                hook.run();
+            }
+        }
+        @Override public void recordSentVolume(float volume) {}
+    }
+
+    /**
+     * Verifies controlled concurrent interleavings between Bluetooth route activation/disconnect
+     * and VolumeLink guest volume delivery / host volume polling.
+     */
+    private static void testConcurrentInterleaving(int max15, String headsetA) {
+        try {
+            // 1. Activation race: while syncRoutes activates isolation for headset A (paused mid-call
+            //    inside setSpeakerPinned(true)), a VolumeLink thread submits a guest volume record
+            //    and a poll thread tries to read Android's headset volume. Both must serialize behind
+            //    activation: guest volume updates pinned speaker gain only (never STREAM_MUSIC), and
+            //    volumePoll never leaks headset STREAM_MUSIC to the guest.
+            VolumeSync.MacSpeakerSync sync = new VolumeSync.MacSpeakerSync();
+            RecordingPort port = new RecordingPort();
+            port.hostVolume = 0.4f;
+            sync.onLinkConnected(true, null, setOf(), null, max15, port);
+            port.hostStepsWritten.clear();
+            port.sentToGuest.clear();
+            port.pinnedGains.clear();
+
+            CountDownLatch inActivation = new CountDownLatch(1);
+            CountDownLatch finishActivation = new CountDownLatch(1);
+            port.onSetPinned = () -> {
+                port.hostVolume = 0.9f; // Android STREAM_MUSIC now reflects headset volume
+                inActivation.countDown();
+                try {
+                    if (!finishActivation.await(5, TimeUnit.SECONDS))
+                        throw new AssertionError("timed out in activation hook");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            AtomicReference<Throwable> err = new AtomicReference<>();
+            Thread activator = new Thread(() -> {
+                try {
+                    sync.syncRoutes(true, headsetA, setOf(headsetA), null, max15, 20_000L, port);
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            });
+            activator.start();
+            check(inActivation.await(5, TimeUnit.SECONDS), "activation entered setSpeakerPinned");
+
+            Thread guestWriter = new Thread(() -> {
+                try {
+                    sync.onGuestVolume(0.2f, false, max15, 20_010L, port);
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            });
+            Thread hostPoller = new Thread(() -> {
+                try {
+                    sync.pollHostVolume(false, max15, 25_000L, port);
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            });
+            guestWriter.start();
+            hostPoller.start();
+            // Let both threads reach the monitor before releasing activation.
+            Thread.sleep(30);
+            check(port.hostStepsWritten.isEmpty() && port.sentToGuest.isEmpty(),
+                    "guest volume and host poll blocked while activation holds lock");
+            finishActivation.countDown();
+            activator.join(5000);
+            guestWriter.join(5000);
+            hostPoller.join(5000);
+            check(err.get() == null, "activation interleaving threads succeeded: " + err.get());
+            check(sync.isolated(), "isolation active after activation interleaving");
+            check(port.hostStepsWritten.isEmpty(),
+                    "guest speaker volume arriving during activation never wrote headset STREAM_MUSIC");
+            check(port.sentToGuest.isEmpty(),
+                    "volumePoll arriving during activation never leaked headset volume to guest");
+            check(sync.guestVolume() == 0.2f && !port.pinnedGains.isEmpty()
+                    && port.pinnedGains.get(port.pinnedGains.size() - 1) == 0.2f,
+                    "guest volume updated pinned speaker gain after activation");
+
+            // 2. Physical disconnect reseeding race: while syncRoutes transitions from isolated back
+            //    to built-in speaker (paused inside sendToGuest(0.6f)), a concurrent VolumeLink
+            //    thread submits an immediate mute (0f). The immediate mute must run strictly after
+            //    the atomic reseed, never be overwritten by it, and drive STREAM_MUSIC to step 0.
+            port.hostStepsWritten.clear();
+            port.sentToGuest.clear();
+            port.pinnedGains.clear();
+            port.hostVolume = 0.6f;
+            CountDownLatch inReseed = new CountDownLatch(1);
+            CountDownLatch finishReseed = new CountDownLatch(1);
+            port.onSendToGuest = () -> {
+                inReseed.countDown();
+                try {
+                    if (!finishReseed.await(5, TimeUnit.SECONDS))
+                        throw new AssertionError("timed out in reseed hook");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            Thread disconnector = new Thread(() -> {
+                try {
+                    sync.syncRoutes(true, null, setOf(), null, max15, 30_000L, port);
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            });
+            disconnector.start();
+            check(inReseed.await(5, TimeUnit.SECONDS), "physical disconnect entered reseed sendToGuest");
+
+            Thread muteWriter = new Thread(() -> {
+                try {
+                    sync.onGuestVolume(0f, false, max15, 30_010L, port);
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            });
+            muteWriter.start();
+            Thread.sleep(30);
+            check(port.hostStepsWritten.isEmpty(),
+                    "immediate mute waits for physical disconnect reseed to finish atomically");
+            finishReseed.countDown();
+            disconnector.join(5000);
+            muteWriter.join(5000);
+            check(err.get() == null, "disconnect interleaving threads succeeded: " + err.get());
+            check(!sync.isolated(), "isolation cleared after physical disconnect");
+            check(sync.guestVolume() == 0f && sync.sentVolume() == 0f,
+                    "physical disconnect reseed did not overwrite immediate mute");
+            check(port.hostStepsWritten.size() == 1 && port.hostStepsWritten.get(0) == 0,
+                    "immediate mute wrote step 0 to Android STREAM_MUSIC after reseed");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted", e);
+        }
     }
 }
